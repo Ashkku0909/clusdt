@@ -142,6 +142,10 @@ class Config:
     orderflow_min_sl_pct_alts: float = 1.40
     orderflow_flow_meta_ttl_sec: int = 7200  # OI / 資金費率 快取 TTL（降 REST 風險；60–120 分鐘）
     orderflow_rest_refresh_sec: int = 14400  # 本地 WS bars 健康時，REST kline 刷新降到 4h 一次
+    # Phase 3: adaptive Z-score flow thresholds + passive limit retest entries
+    orderflow_flow_z: float = 3.0  # trigger when flow >= mean + z*std (fallback: volume-calibrated)
+    orderflow_flow_sample_sec: float = 30.0  # sample cadence for the rolling flow stats
+    orderflow_passive_entries: bool = True  # sweep/momentum use passive limit retest zones
     orderflow_cooldown_sec: int = 7200
     orderflow_ta_refresh_sec: int = 1800
     orderflow_min_gap_sec: int = 2700
@@ -256,6 +260,9 @@ def load_config() -> Config:
         orderflow_min_sl_pct_alts=_env_float("ORDERFLOW_MIN_SL_PCT_ALTS", 1.40),
         orderflow_flow_meta_ttl_sec=_env_int("ORDERFLOW_FLOW_META_TTL_SEC", 7200),
         orderflow_rest_refresh_sec=_env_int("ORDERFLOW_REST_REFRESH_SEC", 14400),
+        orderflow_flow_z=_env_float("ORDERFLOW_FLOW_Z", 3.0),
+        orderflow_flow_sample_sec=_env_float("ORDERFLOW_FLOW_SAMPLE_SEC", 30.0),
+        orderflow_passive_entries=_env_bool("ORDERFLOW_PASSIVE_ENTRIES", True),
         orderflow_cooldown_sec=_env_int("ORDERFLOW_COOLDOWN_SEC", 7200),
         orderflow_ta_refresh_sec=_env_int("ORDERFLOW_TA_REFRESH_SEC", 1800),
         orderflow_min_gap_sec=_env_int("ORDERFLOW_MIN_GAP_SEC", 2700),

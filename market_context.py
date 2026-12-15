@@ -18,6 +18,8 @@ from pathlib import Path
 
 import requests
 
+from risk_and_grade import TREND_KINDS, grading_profile
+
 log = logging.getLogger(__name__)
 
 REST_BASE = "https://fapi.binance.com"
@@ -371,6 +373,8 @@ def grade_signal(
     """
     if context is None:
         return 0, "—", []
+    profile = grading_profile(kind)
+    is_trend = profile == "trend"
     score = 55
     reasons: list[str] = []
     frame_near = context.frame("1h")
@@ -391,8 +395,10 @@ def grade_signal(
             reasons.append(f"{frame.interval} 趨勢反向")
 
     # 硬否決：1d 與 4h 同時反向 → 逆勢單直接降為 C
+    # （僅 Trend profile；Fade profile 已明確移除逆向否決，
+    #   vwap 依賴自身的 4H SMA200 過濾）
     counter_trend = False
-    if frame1d is not None and frame4h is not None:
+    if is_trend and frame1d is not None and frame4h is not None:
         both_up = frame1d.trend == "up" and frame4h.trend == "up"
         both_down = frame1d.trend == "down" and frame4h.trend == "down"
         if (direction == "short" and both_up) or (direction == "long" and both_down):
@@ -445,20 +451,26 @@ def grade_signal(
     score += {"absorption": 8, "momentum": 6, "divergence": 4}.get(kind, 0)
     if frame_near is not None:
         if frame_near.adx < 18:
-            score -= 20
-            reasons.append(f"ADX1h {frame_near.adx:.0f}（震盪）")
+            # Fade profile（vwap / absorption / divergence）不扣 ADX 震盪分：
+            # 震盪區正是均值回歸訊號的溫床。
+            if is_trend:
+                score -= 20
+                reasons.append(f"ADX1h {frame_near.adx:.0f}（震盪）")
         elif frame_near.adx >= 25:
             score += 5
             reasons.append(f"ADX1h {frame_near.adx:.0f}（趨勢）")
 
     # 上下文陳舊扣分（不信任舊數據的邊緣評分）
-    if context_age is not None and context_age > STALE_CONTEXT_PENALTY_MIN * 60:
-        score -= 10
-        reasons.append(f"上下文 {context_age / 60:.0f} 分鐘前")
-    # 宏觀逾 6 小時（限流期沿用種子）→ 額外扣分，只讓強訊號通過
-    if context_age is not None and context_age > 6 * 3600:
-        score -= 15
-        reasons.append("宏觀上下文逾 6 小時")
+    # 降級模式（Tier 1）時，1h/4h/1d 幀全部來自即時 WS bars，與 REST 時間戳無關，
+    # 因此不套用年齡扣分——否則 A 級（>=82）會幾乎不可能達到。
+    if not degraded:
+        if context_age is not None and context_age > STALE_CONTEXT_PENALTY_MIN * 60:
+            score -= 10
+            reasons.append(f"上下文 {context_age / 60:.0f} 分鐘前")
+        # 宏觀逾 6 小時（限流期沿用種子）→ 額外扣分，只讓強訊號通過
+        if context_age is not None and context_age > 6 * 3600:
+            score -= 15
+            reasons.append("宏觀上下文逾 6 小時")
 
     score = max(0, min(100, int(round(score))))
     if counter_trend or cvd_veto:

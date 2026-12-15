@@ -72,6 +72,16 @@ from typing import Deque, Iterable
 import requests
 import websockets
 
+from detectors import (
+    NATURE_DEFENSE,
+    NATURE_SWEEP,
+    DetectionInputs,
+    Level,
+    SignalCandidate,
+    WindowStats,
+    detect_all,
+)
+from flow_stats import RollingZScore
 from local_bars import LocalBarAggregator, adx_from_bars, atr_from_bars
 from market_context import (
     GRADE_RANK,
@@ -84,9 +94,19 @@ from market_context import (
     save_context_cache,
     trend_zh,
 )
+from risk_and_grade import (
+    DistanceFloors,
+    LevelPlan,
+    asset_bucket,
+    distance_floors,
+    grading_profile,
+    plan_levels,
+)
 from runtime import (
+    CANDIDATE_AGGREGATOR,
     CONTEXT_HEALER,
     AlertBudget,
+    BucketGate,
     ContextHealer,
     RestGate,
     atomic_write_json,
@@ -174,31 +194,6 @@ def symbol_label(symbol: str) -> str:
     code = (symbol or "").upper()
     return SYMBOL_LABELS.get(code, code.replace("USDT", ""))
 
-NATURE_SWEEP = "連續市價吃單 (主動做市主力)"
-NATURE_DEFENSE = "關鍵位強勢防守"
-
-LEVEL_TEXT = {
-    ("high", "long"): "突破前高阻力位 ${price:,.2f}",
-    ("high", "short"): "防禦前高阻力位 ${price:,.2f}",
-    ("low", "long"): "測試前低支撐位 ${price:,.2f}",
-    ("low", "short"): "跌破前低支撐位 ${price:,.2f}",
-}
-
-
-def _level_text(level_kind: str, direction: str, level_price: float, entry_price: float) -> str:
-    """關鍵位置文字（依進場價相對關鍵位的實際位置選詞，避免語意矛盾）。
-
-    - 高＋買：進場價 >= 高點 → 突破；在其下方 → 測試
-    - 低＋賣：進場價 <= 低點 → 跌破；在其上方 → 測試
-    """
-    if level_kind == "high" and direction == "long":
-        verb = "突破" if entry_price >= level_price else "測試"
-        return f"{verb}前高阻力位 ${level_price:,.2f}"
-    if level_kind == "low" and direction == "short":
-        verb = "跌破" if entry_price <= level_price else "測試"
-        return f"{verb}前低支撐位 ${level_price:,.2f}"
-    return LEVEL_TEXT[(level_kind, direction)].format(price=level_price)
-
 TRIGGER_LABELS = {
     "single_block": "單筆巨量吃單",
     "window_flow": "15 秒內同向連續吃單",
@@ -270,24 +265,8 @@ class OrderflowSignal:
     vwap_sigma: float = 0.0
     spot_price: float = 0.0
     degraded: bool = False  # Tier 1: REST/OI/費率不可用（已中性計分）
-
-
-@dataclass(slots=True, frozen=True)
-class SignalCandidate:
-    """偵測器產出的候選訊號（尚未通過冷卻／間隔過濾）。"""
-
-    kind: str
-    direction: str
-    nature: str
-    notional: float
-    qty: float
-    trigger: str
-    level_kind: str
-    level_price: float
-    level_text: str
-    flow_share: float = 0.0
-    flow_window: str = ""
-    entry_mode: str = "market"
+    validity_note: str = ""  # limit-order validity wording on the card
+    stop_units: str = "ATR"  # "ATR" or "σ"
 
 
 class FlowWindow:
@@ -546,6 +525,7 @@ def format_orderflow_alert(signal: OrderflowSignal) -> str:
     direction_zh = "多頭" if long_side else "空頭"
     structure = signal.level_text or signal.nature
     limit_mode = signal.entry_mode == "limit" and signal.spot_price > 0
+    vwap_limit = limit_mode and signal.vwap > 0 and signal.vwap_sigma > 0
     spot = signal.spot_price if limit_mode else entry
     lines = [
         f"{_grade_badge(signal.score)}｜{DIRECTION_LIGHTS[signal.direction]} "
@@ -556,21 +536,27 @@ def format_orderflow_alert(signal: OrderflowSignal) -> str:
     if limit_mode:
         # 掛單型：價格還沒到，進場價是「未來的成交價」，不可寫成現價
         dist = (entry - spot) / spot * 100.0
+        why = "待回調至 σ 帶" if vwap_limit else ("待回調至突破位" if long_side else "待反彈至跌破位")
         lines.append(
-            f"📌 限價掛單 ${_fmt_price(entry)}（距現價 {dist:+.2f}%｜"
-            f"{'待回調' if long_side else '待反彈'}至 σ 帶）"
+            f"📌 限價掛單 ${_fmt_price(entry)}（距現價 {dist:+.2f}%｜{why}）"
         )
-        lines.append(
-            f"🎯 成交區 ${_fmt_price(signal.entry_low)} – ${_fmt_price(signal.entry_high)}"
-            f"（σ ${_fmt_price(signal.vwap_sigma)}｜VWAP 均值 ${_fmt_price(signal.vwap)}）"
-        )
+        if vwap_limit:
+            lines.append(
+                f"🎯 成交區 ${_fmt_price(signal.entry_low)} – ${_fmt_price(signal.entry_high)}"
+                f"（σ ${_fmt_price(signal.vwap_sigma)}｜VWAP 均值 ${_fmt_price(signal.vwap)}）"
+            )
+        else:
+            lines.append(
+                f"🎯 成交區 ${_fmt_price(signal.entry_low)} – ${_fmt_price(signal.entry_high)}"
+                f"（回踩掛單）"
+            )
     else:
         lines.append(
             f"🎯 進場 ${_fmt_price(signal.entry_low)} – ${_fmt_price(signal.entry_high)}"
             f"（距現價 {_zone_pct(entry, signal.entry_low):+.2f}% ~ {_zone_pct(entry, signal.entry_high):+.2f}%）"
         )
     # 止損的度量單位要說實話：VWAP 訊號用的是 σ，不是 ATR
-    if limit_mode and signal.vwap_sigma > 0:
+    if signal.stop_units == "σ" and signal.vwap_sigma > 0:
         stop_ratio = abs(entry - signal.stop_loss) / signal.vwap_sigma
         stop_units = f"{stop_ratio:.2f}×σ"
     else:
@@ -583,9 +569,9 @@ def format_orderflow_alert(signal: OrderflowSignal) -> str:
         f"🥉 TP3 ${_fmt_price(signal.tp3)}（{_pct(signal.tp3)}｜{r3:.2f}R）→ 留 20% 追趨勢",
         "📊 微觀結構與主力依據：",
     ]
-    if limit_mode:
+    deviation = (spot - signal.vwap) / signal.vwap_sigma if (vwap_limit and signal.vwap_sigma > 0) else 0.0
+    if vwap_limit:
         # 均值回歸沒有「大單流向」可講，硬寫 $0.00M 反而傷信任
-        deviation = (spot - signal.vwap) / signal.vwap_sigma if signal.vwap_sigma > 0 else 0.0
         lines.append(
             f"• 均值結構：現價偏離成交量加權均價 {deviation:+.2f}σ"
             f"｜σ 帶寬 {signal.vwap_sigma / signal.vwap * 100:.2f}%"
@@ -607,10 +593,14 @@ def format_orderflow_alert(signal: OrderflowSignal) -> str:
             f"即時資金流{'同向' if signal.cvd_aligned else '反向'}（評分 {signal.score}/100）"
         )
     if limit_mode:
-        lines.append(
-            "⏱ 執行紀律：掛單有效期至下一根 4H K 收盤；期內未成交自動失效，"
-            "成交後 12 根 4H 未達 TP1 即手動離場"
-        )
+        validity = signal.validity_note or "期內未成交自動失效"
+        if vwap_limit:
+            lines.append(
+                f"⏱ 執行紀律：掛單{validity}；期內未成交自動失效，"
+                "成交後 12 根 4H 未達 TP1 即手動離場"
+            )
+        else:
+            lines.append(f"⏱ 執行紀律：掛單{validity}；未成交自動失效，成交後依 TP 分批減倉")
     else:
         lines.append("⏱ 執行紀律：60 分鐘內未進場、或未成交前已觸及 TP1 則取消掛單")
     if getattr(signal, "degraded", False):
@@ -635,8 +625,10 @@ class OrderflowEngine:
         dry_run: bool = False,
         budget: "AlertBudget | None" = None,
         gate: "RestGate | None" = None,
+        bucket_gate: "BucketGate | None" = None,
     ) -> None:
         self.symbol = (symbol or getattr(cfg, "binance_symbol", "") or CANDIDATE_SYMBOLS[0]).upper()
+        self.bucket = asset_bucket(self.symbol)
         self.block_usd = float(cfg.orderflow_block_usd)
         self.window_usd = float(cfg.orderflow_window_usd)
         self.window_ms = int(cfg.orderflow_window_sec) * 1000
@@ -697,6 +689,15 @@ class OrderflowEngine:
         self.max_window_usd = float(cfg.orderflow_max_window_usd)
         self.budget = budget
         self.gate = gate or RestGate()
+        self.bucket_gate = bucket_gate
+        # Phase 3: adaptive Z-score flow thresholds
+        self.flow_z = float(getattr(cfg, "orderflow_flow_z", 3.0))
+        self.flow_sample_sec = float(getattr(cfg, "orderflow_flow_sample_sec", 30.0))
+        self.z_sweep = RollingZScore()
+        self.z_mom_delta = RollingZScore()
+        self.z_mom_total = RollingZScore()
+        self.z_div = RollingZScore()
+        self._next_flow_sample_at = 0.0
         self.context: MarketContext | None = None
         self.min_grade = str(cfg.orderflow_min_grade).upper()
 
@@ -741,6 +742,13 @@ class OrderflowEngine:
         self._degradation_tier: int = 0
         self._last_admin_alert_at: float = 0.0
         self.rest_refresh_sec = float(getattr(cfg, "orderflow_rest_refresh_sec", 14400.0))
+        # Phase 2.5: bounded outbox + background refresh so a 30s Telegram 429
+        # backoff or a slow REST call can never stall `@trade` ingestion.
+        self._outbox: asyncio.Queue | None = None
+        self._dispatcher_task: asyncio.Task | None = None
+        self._refresh_task: asyncio.Task | None = None
+        self._outbox_dropped = 0
+        self.passive_entries = bool(getattr(cfg, "orderflow_passive_entries", True))
 
         self.stats: dict[str, float] = {
             "trades": 0,
@@ -922,9 +930,9 @@ class OrderflowEngine:
                 except (KeyError, TypeError, ValueError):
                     pass
 
-            if applied:
+            if applied and (not need_bars or self._local_bars_seeded):
                 return
-            # 這個來源完全無效（例如磁碟快取太舊）→ 繼續找種子檔
+            # 這個來源完全無效（例如磁碟快取太舊）或缺 bars（舊格式磁碟快取）→ 繼續找種子檔
 
     def resolve(self) -> str:
         """確定並記住實際可用的合約代碼。"""
@@ -1083,46 +1091,6 @@ class OrderflowEngine:
             self.vwap_trend_ma,
             _fmt_price(trend),
             "多頭" if (self.snapshot and self.snapshot.last_price > trend) else "空頭",
-        )
-
-    def _vwap_candidate(self, price: float) -> SignalCandidate | None:
-        """VWAP ± σ 回歸候選：價格逼近 σ 帶、且方向與 4h SMA 趨勢一致。
-
-        回測（23 檔標的、約 750 天、走查驗證）結論：
-        - 只有「趨勢對齊 + 深度 σ 帶 + 掛單成交」具備邊際（樣本外 +0.4R、PF 1.6）
-        - 「低波動」本身不是邊際來源，故不設波動度過濾
-        - 等 K 棒收盤確認再進場會直接轉負，因此必須是掛單型訊號
-        """
-        if not self.enable_vwap or self.vwap <= 0 or self.vwap_sigma <= 0 or self.vwap_trend <= 0:
-            return None
-        sigma = self.vwap_sigma
-        lower = self.vwap - self.vwap_sigma_entry * sigma
-        upper = self.vwap + self.vwap_sigma_entry * sigma
-        approach = self.vwap_approach_sigma * sigma
-        long_ok = price > self.vwap_trend and lower <= price <= lower + approach
-        short_ok = price < self.vwap_trend and upper - approach <= price <= upper
-        if not (long_ok or short_ok):
-            return None
-        direction = "long" if long_ok else "short"
-        band = lower if long_ok else upper
-        distance_atr = abs(price - band) / self.atr if self.atr else 0.0
-        return SignalCandidate(
-            kind="vwap",
-            direction=direction,
-            nature="VWAP σ 帶回歸（順勢回調，掛單成交）",
-            notional=self.win_momentum.total,
-            qty=self.win_momentum.buy_qty + self.win_momentum.sell_qty,
-            trigger="vwap",
-            level_kind="low" if long_ok else "high",
-            level_price=band,
-            level_text=(
-                f"VWAP ${_fmt_price(self.vwap)} 之 {self.vwap_sigma_entry:g}σ "
-                f"{'下' if long_ok else '上'}軌 ${_fmt_price(band)}"
-                f"（距現價 {distance_atr:.2f}×ATR）"
-            ),
-            flow_share=0.0,
-            flow_window="4h VWAP σ",
-            entry_mode="limit",
         )
 
     def _refresh_context(self, force: bool = False) -> None:
@@ -1446,6 +1414,7 @@ class OrderflowEngine:
         self.bars.on_trade(event.trade_time_ms, event.price, event.qty, event.taker_buy)
         if self.bars.take_dirty():
             self._recompute_from_bars()
+        self._sample_flow_stats(time.time())
         self.stats["max_buy_flow"] = max(self.stats["max_buy_flow"], self.win_sweep.buy)
         self.stats["max_sell_flow"] = max(self.stats["max_sell_flow"], self.win_sweep.sell)
 
@@ -1529,215 +1498,118 @@ class OrderflowEngine:
             pass
 
     # ------------------------------------------------------------------ #
+    # 訊號偵測（委派給純函數 detectors.py；Phase 3）
+    # ------------------------------------------------------------------ #
+    def _sample_flow_stats(self, now_epoch: float) -> None:
+        """Feed the rolling Z-score trackers every `flow_sample_sec` (O(1))."""
+        if now_epoch < self._next_flow_sample_at:
+            return
+        self._next_flow_sample_at = now_epoch + self.flow_sample_sec
+        self.z_sweep.observe(max(self.win_sweep.buy, self.win_sweep.sell))
+        self.z_mom_delta.observe(abs(self.win_momentum.delta))
+        self.z_mom_total.observe(self.win_momentum.total)
+        self.z_div.observe(abs(self.win_div.delta))
+
+    def _eff_sweep_threshold(self) -> tuple[float, float]:
+        """(window_threshold, block_threshold) — Z-score when ready, else calibrated."""
+        if self.flow_z > 0:
+            z_val = self.z_sweep.threshold(self.flow_z, self.min_window_usd)
+            if z_val is not None:
+                return z_val, z_val * 0.25
+        return self.window_usd, self.block_usd
+
+    def _eff_threshold(self, stat: RollingZScore, calibrated: float) -> float:
+        if self.flow_z <= 0:
+            return calibrated
+        z_val = stat.threshold(self.flow_z, self.min_window_usd)
+        return z_val if z_val is not None else calibrated
+
+    def _window_stats(self, window: FlowWindow) -> WindowStats:
+        return WindowStats(
+            buy=window.buy,
+            sell=window.sell,
+            buy_qty=window.buy_qty,
+            sell_qty=window.sell_qty,
+            first_price=window.first_price(),
+        )
+
+    def _anchored_levels(self) -> tuple[Level, ...]:
+        """Anchored UTC daily high/low, PDH/PDL and 4H swing pivots."""
+        levels: list[Level] = []
+        daily = self.bars.daily_levels()
+        if daily["daily_high"] > 0:
+            levels.append(Level("high", daily["daily_high"], "日內高"))
+        if daily["daily_low"] > 0:
+            levels.append(Level("low", daily["daily_low"], "日內低"))
+        if daily["pdh"] > 0:
+            levels.append(Level("high", daily["pdh"], "前日高"))
+        if daily["pdl"] > 0:
+            levels.append(Level("low", daily["pdl"], "前日低"))
+        swing_high, swing_low = self.bars.swing_pivots()
+        if swing_high > 0:
+            levels.append(Level("high", swing_high, "4H 擺動高"))
+        if swing_low > 0:
+            levels.append(Level("low", swing_low, "4H 擺動低"))
+        if not levels and self.snapshot is not None:
+            levels.append(Level("high", self.snapshot.high_24h, "24h 高"))
+            levels.append(Level("low", self.snapshot.low_24h, "24h 低"))
+        return tuple(levels)
+
+    def _detection_inputs(self, event: TradeEvent) -> DetectionInputs:
+        snapshot = self.snapshot
+        sweep_thr, block_thr = self._eff_sweep_threshold()
+        return DetectionInputs(
+            price=event.price,
+            atr=self.atr or 0.0,
+            taker_buy=event.taker_buy,
+            notional=event.notional,
+            qty=event.qty,
+            high_24h=snapshot.high_24h if snapshot is not None else 0.0,
+            low_24h=snapshot.low_24h if snapshot is not None else 0.0,
+            levels=self._anchored_levels(),
+            sweep=self._window_stats(self.win_sweep),
+            momentum=self._window_stats(self.win_momentum),
+            divergence=self._window_stats(self.win_div),
+            block_usd=block_thr,
+            window_usd=sweep_thr,
+            momentum_usd=self._eff_threshold(self.z_mom_delta, self.momentum_usd),
+            absorption_usd=self._eff_threshold(self.z_mom_total, self.absorption_usd),
+            divergence_usd=self._eff_threshold(self.z_div, self.divergence_usd),
+            momentum_share=self.momentum_share,
+            absorption_range_pct=self.absorption_range_pct,
+            divergence_price_pct=self.divergence_price_pct,
+            proximity_pct=self.proximity_pct,
+            breakout_cushion_atr=self.breakout_cushion_atr,
+            vwap=self.vwap,
+            vwap_sigma=self.vwap_sigma,
+            vwap_trend=self.vwap_trend,
+            vwap_sigma_entry=self.vwap_sigma_entry,
+            vwap_approach_sigma=self.vwap_approach_sigma,
+            enable_sweep=True,
+            enable_momentum=self.enable_momentum,
+            enable_absorption=self.enable_absorption,
+            enable_divergence=self.enable_divergence,
+            enable_vwap=self.enable_vwap,
+        )
+
+    def _build_candidates(self, event: TradeEvent) -> list[SignalCandidate]:
+        result = detect_all(self._detection_inputs(event))
+        self.stats["suppressed_sr"] += result.suppressed_sr
+        self.stats["suppressed_cushion"] += result.suppressed_cushion
+        return result.candidates
+
+    # ------------------------------------------------------------------ #
     # 訊號偵測（四類確定性訊號；每筆成交最多發一種）
     # ------------------------------------------------------------------ #
-    def _build_candidates(self, event: TradeEvent) -> list[SignalCandidate]:
-        price = event.price
-        high = self.snapshot.high_24h
-        low = self.snapshot.low_24h
-        dist_high = abs(high - price) / high * 100.0 if high > 0 else float("inf")
-        dist_low = abs(price - low) / low * 100.0 if low > 0 else float("inf")
-        near_high = dist_high <= self.proximity_pct
-        near_low = dist_low <= self.proximity_pct
-        candidates: list[SignalCandidate] = []
-
-        # 1) 巨量吸收：5 分鐘雙向總量巨大但價格推不動，且貼著關鍵位但「未」突破
-        if self.enable_absorption and (near_high or near_low):
-            first_300 = self.win_momentum.first_price()
-            move_300 = abs(price - first_300) / first_300 * 100.0 if first_300 else float("inf")
-            if self.win_momentum.total >= self.absorption_usd and move_300 <= self.absorption_range_pct:
-                buy_dominant = self.win_momentum.buy >= self.win_momentum.sell
-                direction = ""
-                level_kind = ""
-                if near_low and price > low and not buy_dominant:
-                    direction, level_kind = "long", "low"  # 低點賣壓被接走
-                elif near_high and price < high and buy_dominant:
-                    direction, level_kind = "short", "high"  # 高點買盤被吃掉
-                if direction:
-                    level_price = low if level_kind == "low" else high
-                    candidates.append(
-                        SignalCandidate(
-                            kind="absorption",
-                            direction=direction,
-                            nature="關鍵位巨量吸收（掃單被接走）",
-                            notional=self.win_momentum.total,
-                            qty=self.win_momentum.buy_qty + self.win_momentum.sell_qty,
-                            trigger="absorption",
-                            level_kind=level_kind,
-                            level_price=level_price,
-                            level_text=_level_text(level_kind, direction, level_price, price),
-                            flow_share=(
-                                max(self.win_momentum.buy, self.win_momentum.sell)
-                                / self.win_momentum.total
-                                if self.win_momentum.total > 0
-                                else 0.0
-                            ),
-                            flow_window="過去 5 分鐘",
-                        )
-                    )
-
-        # 2) 量價背離：15 分鐘累計 delta 與價格方向相反（僅限 24h 極值附近）
-        if self.enable_divergence:
-            first_900 = self.win_div.first_price()
-            delta_900 = self.win_div.delta
-            near_high_zone = dist_high <= 0.6 or (
-                high > 0 and (high - price) <= 0.5 * (self.atr or 0.0)
-            )
-            near_low_zone = dist_low <= 0.6 or (
-                low > 0 and (price - low) <= 0.5 * (self.atr or 0.0)
-            )
-            div_share = (
-                max(self.win_div.buy, self.win_div.sell) / self.win_div.total
-                if self.win_div.total > 0
-                else 0.0
-            )
-            if first_900 and abs(delta_900) >= self.divergence_usd:
-                move_900 = (price - first_900) / first_900 * 100.0
-                if delta_900 <= -self.divergence_usd and move_900 >= self.divergence_price_pct:
-                    if not near_high_zone:
-                        self.stats["suppressed_sr"] += 1
-                        log.debug("%s 背離做空但不在 24h 高點區，忽略", self.symbol)
-                    else:
-                        candidates.append(
-                            SignalCandidate(
-                                kind="divergence",
-                                direction="short",
-                                nature="量價背離（價漲量賣、疑似派發）",
-                                notional=abs(delta_900),
-                                qty=self.win_div.sell_qty,
-                                trigger="divergence",
-                                level_kind="high",
-                                level_price=high,
-                                level_text=f"24h 高位區 ${high:,.2f}（距 {dist_high:.2f}%）",
-                                flow_share=div_share,
-                                flow_window="過去 15 分鐘",
-                            )
-                        )
-                elif delta_900 >= self.divergence_usd and move_900 <= -self.divergence_price_pct:
-                    if not near_low_zone:
-                        self.stats["suppressed_sr"] += 1
-                        log.debug("%s 背離做多但不在 24h 低點區，忽略", self.symbol)
-                    else:
-                        candidates.append(
-                            SignalCandidate(
-                                kind="divergence",
-                                direction="long",
-                                nature="量價背離（價跌量買、疑似吸籌）",
-                                notional=abs(delta_900),
-                                qty=self.win_div.buy_qty,
-                                trigger="divergence",
-                                level_kind="low",
-                                level_price=low,
-                                level_text=f"24h 低位區 ${low:,.2f}（距 {dist_low:.2f}%）",
-                                flow_share=div_share,
-                                flow_window="過去 15 分鐘",
-                            )
-                        )
-
-        # 3) 動能突破：5 分鐘主動方向高度集中且價格創 24h 新高／新低
-        if self.enable_momentum and self.win_momentum.total > 0:
-            delta_300 = self.win_momentum.delta
-            buy_share = self.win_momentum.buy / self.win_momentum.total
-            cushion = self.breakout_cushion_atr * (self.atr or 0.0)
-            if delta_300 >= self.momentum_usd and buy_share >= self.momentum_share and price >= high:
-                if high > 0 and (price - high) > cushion:
-                    self.stats["suppressed_cushion"] += 1
-                    log.debug("多頭突破已超漲 %.2f%%（> %.2f×ATR），不追高", (price - high) / high * 100.0, self.breakout_cushion_atr)
-                else:
-                    candidates.append(
-                        SignalCandidate(
-                            kind="momentum",
-                            direction="long",
-                            nature="動能突破（主動買壓制）",
-                            notional=self.win_momentum.buy,
-                            qty=self.win_momentum.buy_qty,
-                            trigger="momentum",
-                            level_kind="high",
-                            level_price=high,
-                            level_text=f"突破 24h 高點 ${high:,.2f}（新高效應）",
-                            flow_share=buy_share,
-                            flow_window="過去 5 分鐘",
-                        )
-                    )
-            elif -delta_300 >= self.momentum_usd and (1.0 - buy_share) >= self.momentum_share and price <= low:
-                if low > 0 and (low - price) > cushion:
-                    self.stats["suppressed_cushion"] += 1
-                    log.debug("空頭突破已超跌 %.2f%%（> %.2f×ATR），不追空", (low - price) / low * 100.0, self.breakout_cushion_atr)
-                else:
-                    candidates.append(
-                        SignalCandidate(
-                            kind="momentum",
-                            direction="short",
-                            nature="動能突破（主動賣壓制）",
-                            notional=self.win_momentum.sell,
-                            qty=self.win_momentum.sell_qty,
-                            trigger="momentum",
-                            level_kind="low",
-                            level_price=low,
-                            level_text=f"跌破 24h 低點 ${low:,.2f}（新低效應）",
-                            flow_share=1.0 - buy_share,
-                            flow_window="過去 5 分鐘",
-                        )
-                    )
-
-        # 4) VWAP ± σ 回歸（掛單型；只在價格逼近 σ 帶且順著 4h SMA200 方向時觸發）
-        vwap_candidate = self._vwap_candidate(price)
-        if vwap_candidate is not None:
-            candidates.append(vwap_candidate)
-
-        # 5) 原有：60 秒單筆／同向累計吃單 + 關鍵位過濾
-        single_hit = event.notional >= self.block_usd
-        window_flow = self.win_sweep.buy if event.taker_buy else self.win_sweep.sell
-        window_hit = window_flow >= self.window_usd
-        if not (single_hit or window_hit):
-            return candidates
-        if not (near_high or near_low):
-            self.stats["suppressed_sr"] += 1
-            log.debug(
-                "大單 %.0f 未接近關鍵位（距高點 %.2f%%、距低點 %.2f%%），壓制",
-                event.notional,
-                dist_high,
-                dist_low,
-            )
-            return candidates
-        if near_high and near_low:
-            level_kind = "high" if dist_high <= dist_low else "low"
-        else:
-            level_kind = "high" if near_high else "low"
-        level_price = high if level_kind == "high" else low
-        direction = "long" if event.taker_buy else "short"
-        nature = (
-            NATURE_DEFENSE
-            if (direction == "long" and level_kind == "low") or (direction == "short" and level_kind == "high")
-            else NATURE_SWEEP
-        )
-        if window_hit:
-            notional_out = window_flow
-            qty_out = sum(t.qty for t in self.win_sweep.events if t.taker_buy == event.taker_buy)
-        else:
-            notional_out = event.notional
-            qty_out = event.qty
-        candidates.append(
-            SignalCandidate(
-                kind="sweep",
-                direction=direction,
-                nature=nature,
-                notional=notional_out,
-                qty=qty_out,
-                trigger="window_flow" if window_hit else "single_block",
-                level_kind=level_kind,
-                level_price=level_price,
-                level_text=_level_text(level_kind, direction, level_price, price),
-                flow_share=(
-                    window_flow / self.win_sweep.total if window_hit and self.win_sweep.total > 0 else 1.0
-                ),
-                flow_window="過去 60 秒",
-            )
-        )
-        return candidates
+    # ------------------------------------------------------------------ #
+    # 訊號最終組裝（Phase 3: risk_and_grade.plan_levels）
+    # ------------------------------------------------------------------ #
+    def _floors(self) -> DistanceFloors:
+        # `min_tp1_pct` / `min_sl_pct` 已在 __init__ 依 asset_class 解析。
+        return DistanceFloors(min_tp1_pct=self.min_tp1_pct, min_sl_pct=self.min_sl_pct)
 
     def _finalize(self, candidate: SignalCandidate, event: TradeEvent, clock: float) -> OrderflowSignal | None:
-        """共用過濾（冷卻／全域間隔／同價推移）與訊號組裝。"""
+        """共用過濾（冷卻／間隔／同價推移／評級）與訊號組裝。"""
         direction = candidate.direction
         price = event.price
 
@@ -1774,14 +1646,17 @@ class OrderflowEngine:
             log.debug("%s 方向冷卻中（剩餘 %.0f 秒），壓制", direction, self._cooldown_until[direction] - clock)
             return None
 
-        # --- 全域最小間隔（任何方向；防連環刷頻）---
-        if (clock - self._last_alert_at) < self.min_gap_sec:
+        # --- 全域最小間隔（Phase 3: 分流到 crypto / commodities 兩個獨立桶）---
+        if self.bucket_gate is not None:
+            if not self.bucket_gate.allow(self.bucket, clock):
+                self.stats["suppressed_gap"] += 1
+                log.debug(
+                    "%s 分組(%s)冷卻中（剩餘 %.0f 秒），壓制",
+                    self.symbol, self.bucket, self.bucket_gate.remaining(self.bucket, clock),
+                )
+                return None
+        elif (clock - self._last_alert_at) < self.min_gap_sec:
             self.stats["suppressed_gap"] += 1
-            log.debug(
-                "距上次警報僅 %.0f 秒（< %d 秒全域間隔），壓制",
-                clock - self._last_alert_at,
-                int(self.min_gap_sec),
-            )
             return None
 
         # --- 同方向需有足夠價格推移（避免同價位反覆觸發）---
@@ -1793,10 +1668,7 @@ class OrderflowEngine:
                 self.stats["suppressed_move"] += 1
                 log.debug(
                     "同方向自上次警報僅 %.2f%% / %.2f×ATR（需 %.2f%% 或 %.2f×ATR），壓制",
-                    moved_pct,
-                    moved_atr,
-                    self.min_move_pct,
-                    self.min_move_atr_mult,
+                    moved_pct, moved_atr, self.min_move_pct, self.min_move_atr_mult,
                 )
                 return None
 
@@ -1812,20 +1684,12 @@ class OrderflowEngine:
             self.stats["suppressed_grade"] += 1
             log.debug("評級 %s（%d 分）低於門檻 %s，壓制", grade, score, self._effective_min_grade())
             return None
-        # 技術面不可用時，量價背離沒有參考點（純靠 TA 反向）→ 不發；
-        # 其餘訊號需流量 >= 動能門檻（約 2 倍窗口）才發，避免限流期間刷低質量單
         if grade == "—":
             if candidate.kind == "divergence":
                 self.stats["suppressed_grade"] += 1
-                log.debug("技術面不可用，壓制量價背離訊號")
                 return None
             if candidate.notional < self.momentum_usd:
                 self.stats["suppressed_grade"] += 1
-                log.debug(
-                    "技術面不可用且流量 $%.0f < 動能門檻 $%.0f，壓制",
-                    candidate.notional,
-                    self.momentum_usd,
-                )
                 return None
 
         # --- 全域警報預算（所有標的共用 1 小時上限）---
@@ -1834,70 +1698,42 @@ class OrderflowEngine:
             log.debug("全域警報預算已滿（%d/小時），壓制", self.budget.max_per_hour)
             return None
 
-        atr = self.atr
-        if atr is None or atr <= 0:
+        if self.atr is None or self.atr <= 0:
             return None
-        # VWAP σ 帶走獨立路徑：它是「限價掛單」而不是「現價可進」的訊號
-        if candidate.kind == "vwap":
-            return self._finalize_vwap(candidate, event, clock, grade, score, reasons, price)
-        # --- 掛單區：必須包住現價（否則就是「看得到吃不到」的掛單）
-        # 動能突破：等回踩 → 區間偏現價下方；均值回歸：以現價為中心、向關鍵位延伸
-        max_offset = 0.25 * atr
-        if candidate.kind == "momentum":
-            pull, push = 0.20, 0.05
-        else:
-            pull, push = 0.15, 0.10
-        if direction == "long":
-            entry_low, entry_high = price - pull * atr, price + push * atr
-            level = candidate.level_price
-            if level > 0 and 0 <= (price - level) <= max_offset:
-                entry_low = min(entry_low, level)
-                entry_high = max(entry_high, level)
-            # 超出容忍距離的關鍵位代表行情已走遠 → 這張單不可能成交
-            if candidate.kind != "momentum" and level > 0 and (price - level) > max_offset:
+
+        floors = self._floors()
+        plan, reject = plan_levels(
+            kind=candidate.kind,
+            direction=direction,
+            price=price,
+            atr=atr,
+            level_price=candidate.level_price,
+            atr_mult=self.atr_mult,
+            tp1_mult=self.tp1_mult,
+            tp2_mult=self.tp2_mult,
+            tp3_mult=self.tp3_mult,
+            min_tp1_pct=floors.min_tp1_pct,
+            min_sl_pct=floors.min_sl_pct,
+            passive=self.passive_entries,
+            vwap=self.vwap,
+            vwap_sigma=self.vwap_sigma,
+            vwap_sigma_entry=self.vwap_sigma_entry,
+            vwap_sigma_stop=self.vwap_sigma_stop,
+        )
+        if plan is None:
+            if reject == "tp":
+                self.stats["suppressed_tp"] += 1
+            elif reject == "entry":
                 self.stats["suppressed_entry"] += 1
-                log.debug(
-                    "%s 多單關鍵位 $%.4f 已低於現價 %.2f×ATR，掛單不可能成交，丟棄",
-                    self.symbol,
-                    level,
-                    (price - level) / atr,
-                )
-                return None
-        else:
-            entry_low, entry_high = price - push * atr, price + pull * atr
-            level = candidate.level_price
-            if level > 0 and 0 <= (level - price) <= max_offset:
-                entry_low = min(entry_low, level)
-                entry_high = max(entry_high, level)
-            if candidate.kind != "momentum" and level > 0 and (level - price) > max_offset:
-                self.stats["suppressed_entry"] += 1
-                log.debug(
-                    "%s 空單關鍵位 $%.4f 已高於現價 %.2f×ATR，掛單不可能成交，丟棄",
-                    self.symbol,
-                    level,
-                    (level - price) / atr,
-                )
-                return None
-        # --- 距離下限：低波動標的用資產類別地板放寬目標，而不是靜音
-        stop_dist = max(self.atr_mult * atr, self.min_sl_pct / 100.0 * price)
-        tp1_dist = max(self.tp1_mult * atr, self.min_tp1_pct / 100.0 * price)
-        tp2_dist = max(self.tp2_mult * atr, tp1_dist * 2.0)
-        tp3_dist = max(self.tp3_mult * atr, tp1_dist * (self.tp3_mult / max(self.tp1_mult, 0.1)))
-        if tp1_dist / price * 100.0 > 8.0:
-            self.stats["suppressed_tp"] += 1
-            log.debug("%s 目標距離異常（%.1f%%），丟棄", self.symbol, tp1_dist / price * 100.0)
+            log.debug("%s 價位規劃失敗（%s），丟棄 %s", self.symbol, reject, candidate.kind)
             return None
-        if direction == "long":
-            stop_loss = min(price - stop_dist, entry_low - 0.30 * atr)
-            tp1, tp2, tp3 = price + tp1_dist, price + tp2_dist, price + tp3_dist
-        else:
-            stop_loss = max(price + stop_dist, entry_high + 0.30 * atr)
-            tp1, tp2, tp3 = price - tp1_dist, price - tp2_dist, price - tp3_dist
+
+        is_vwap = candidate.kind == "vwap"
         signal = OrderflowSignal(
             symbol=self.symbol,
             direction=direction,
-            entry_price=price,
-            stop_loss=stop_loss,
+            entry_price=plan.entry_price,
+            stop_loss=plan.stop_loss,
             atr=self.atr,
             atr_mult=self.atr_mult,
             nature=candidate.nature,
@@ -1911,21 +1747,29 @@ class OrderflowEngine:
             kind=candidate.kind,
             grade=grade,
             score=score,
-            entry_low=entry_low,
-            entry_high=entry_high,
-            tp1=tp1,
-            tp2=tp2,
-            tp3=tp3,
+            entry_low=plan.entry_low,
+            entry_high=plan.entry_high,
+            tp1=plan.tp1,
+            tp2=plan.tp2,
+            tp3=plan.tp3,
             flow_share=candidate.flow_share,
             flow_window=candidate.flow_window,
             context_text=context_line(self.context, reasons),
             context_frames=dict(self.context.frames) if self.context is not None else {},
             cvd_aligned=_cvd_aligned(self.context, direction),
+            entry_mode=plan.entry_mode,
+            vwap=self.vwap if is_vwap else 0.0,
+            vwap_sigma=self.vwap_sigma if is_vwap else 0.0,
+            spot_price=plan.spot_price,
             degraded=self._degradation_tier >= 1,
+            validity_note=plan.validity_note,
+            stop_units=plan.stop_units,
         )
         self._cooldown_until[direction] = clock + self.cooldown_sec
         self._last_alert_at = clock
-        self._last_alert_price[direction] = price
+        if self.bucket_gate is not None:
+            self.bucket_gate.mark(self.bucket, clock)
+        self._last_alert_price[direction] = plan.entry_price
         # 發訊後把參考極值更新到成交價（避免同一極值反覆觸發）
         if self.snapshot is not None:
             if direction == "long":
@@ -1936,117 +1780,76 @@ class OrderflowEngine:
         self.stats[f"signal_{candidate.kind}"] = self.stats.get(f"signal_{candidate.kind}", 0) + 1
         return signal
 
-    def _finalize_vwap(
-        self,
-        candidate: SignalCandidate,
-        event: TradeEvent,
-        clock: float,
-        grade: str,
-        score: int,
-        reasons: tuple,
-        spot: float,
-    ) -> OrderflowSignal | None:
-        """σ 帶限價掛單：進場價＝σ 帶價位，停損與目標完全由 σ 與 VWAP 決定。
-
-        回測參數（23 檔標的／約 750 天／走查驗證）：
-            進場 2.8σ、停損 1.0σ、TP1＝VWAP 均值、TP2＝均值+1σ、TP3＝反向 σ 帶
-        樣本外平均 +0.4R、獲利因子 1.6，兩個時期皆為正。
-        """
-        long_side = candidate.direction == "long"
-        sigma = self.vwap_sigma
-        vwap = self.vwap
-        limit_price = candidate.level_price
-        if sigma <= 0 or vwap <= 0 or limit_price <= 0:
-            return None
-
-        stop_dist = max(self.vwap_sigma_stop * sigma, self.min_sl_pct / 100.0 * limit_price)
-        tp1 = vwap
-        tp2 = vwap + sigma if long_side else vwap - sigma
-        tp3 = (
-            vwap + self.vwap_sigma_entry * sigma
-            if long_side
-            else vwap - self.vwap_sigma_entry * sigma
-        )
-        # 目標距離不足資產類別地板 → 手續費吃掉大半報酬，直接不做
-        tp1_dist_pct = abs(tp1 - limit_price) / limit_price * 100.0
-        if tp1_dist_pct < self.min_tp1_pct:
-            self.stats["suppressed_tp"] += 1
-            log.debug(
-                "%s VWAP 目標距離 %.2f%% < 資產類別地板 %.2f%%，丟棄",
-                self.symbol,
-                tp1_dist_pct,
-                self.min_tp1_pct,
-            )
-            return None
-        if tp1_dist_pct > 12.0:
-            self.stats["suppressed_tp"] += 1
-            log.debug("%s VWAP 目標距離異常 %.1f%%，丟棄", self.symbol, tp1_dist_pct)
-            return None
-
-        stop_loss = limit_price - stop_dist if long_side else limit_price + stop_dist
-        pad = 0.10 * sigma
-        entry_low, entry_high = limit_price - pad, limit_price + pad
-        signal = OrderflowSignal(
-            symbol=self.symbol,
-            direction=candidate.direction,
-            entry_price=limit_price,
-            stop_loss=stop_loss,
-            atr=self.atr or 0.0,
-            atr_mult=self.atr_mult,
-            nature=candidate.nature,
-            notional=candidate.notional,
-            qty=candidate.qty,
-            trigger=candidate.trigger,
-            level_kind=candidate.level_kind,
-            level_price=candidate.level_price,
-            level_text=candidate.level_text,
-            trade_time=datetime.fromtimestamp(event.trade_time_ms / 1000.0, tz=timezone.utc),
-            kind="vwap",
-            grade=grade,
-            score=score,
-            entry_low=entry_low,
-            entry_high=entry_high,
-            tp1=tp1,
-            tp2=tp2,
-            tp3=tp3,
-            flow_share=candidate.flow_share,
-            flow_window=candidate.flow_window,
-            context_text=context_line(self.context, reasons),
-            context_frames=dict(self.context.frames) if self.context is not None else {},
-            cvd_aligned=_cvd_aligned(self.context, candidate.direction),
-            entry_mode="limit",
-            vwap=vwap,
-            vwap_sigma=sigma,
-            spot_price=spot,
-            degraded=self._degradation_tier >= 1,
-        )
-        self._cooldown_until[candidate.direction] = clock + self.cooldown_sec
-        self._last_alert_at = clock
-        # 參考價用掛單價：同一條 σ 帶不重複發報
-        self._last_alert_price[candidate.direction] = limit_price
-        self.stats["signals"] += 1
-        self.stats["signal_vwap"] = self.stats.get("signal_vwap", 0) + 1
-        return signal
-
-    # ------------------------------------------------------------------ #
-    # asyncio 常駐任務
-    # ------------------------------------------------------------------ #
     def stop(self) -> None:
         self._stopping = True
 
     async def run_forever(self) -> None:
-        """常駐監聽；斷線以指數退避重連（5s → 60s 上限）。"""
+        """常駐監聽；斷線以指數退避重連（5s → 60s 上限）。
+
+        Phase 2.5：派發與 REST 刷新均不在 WS 讀取迴圈內 await，避免背壓。
+        """
         backoff = 5.0
-        while not self._stopping:
+        self._outbox = asyncio.Queue(maxsize=64)
+        self._dispatcher_task = asyncio.create_task(self._dispatch_worker())
+        CANDIDATE_AGGREGATOR.ensure_started()
+        try:
+            while not self._stopping:
+                try:
+                    await self._consume_stream()
+                    backoff = 5.0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 重連語意
+                    log.warning("訂單流串流中斷：%s；%.0f 秒後重連", exc, backoff)
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 60.0)
+        finally:
+            if self._dispatcher_task is not None:
+                self._dispatcher_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._dispatcher_task
+                self._dispatcher_task = None
+
+    def _schedule_refresh(self) -> None:
+        """Fire-and-forget REST refresh; never blocks the WS read loop."""
+        task = self._refresh_task
+        if task is not None and not task.done():
+            return
+        self._refresh_task = asyncio.create_task(
+            asyncio.to_thread(self.refresh_market_data, False)
+        )
+
+    def _enqueue_dispatch(self, signal: OrderflowSignal) -> None:
+        """Non-blocking hand-off to the dispatch worker."""
+        queue = self._outbox
+        if queue is None:
+            return
+        try:
+            queue.put_nowait(signal)
+        except asyncio.QueueFull:
+            # 丢最舊的、保留最新的：訊號比延遲更值錢
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+                queue.task_done()
+            self._outbox_dropped += 1
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(signal)
+
+    async def _dispatch_worker(self) -> None:
+        """Single worker per engine: serialises Telegram + ledger writes off-loop."""
+        queue = self._outbox
+        if queue is None:
+            return
+        while True:
+            signal = await queue.get()
             try:
-                await self._consume_stream()
-                backoff = 5.0
+                await self._dispatch(signal)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - 重連語意
-                log.warning("訂單流串流中斷：%s；%.0f 秒後重連", exc, backoff)
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60.0)
+            except Exception:  # noqa: BLE001 - worker 不可死
+                log.exception("%s 派發 worker 例外", self.symbol)
+            finally:
+                queue.task_done()
 
     async def _consume_stream(self) -> None:
         base = self.symbol.lower()
@@ -2056,7 +1859,7 @@ class OrderflowEngine:
         # 先載入磁碟基準（ATR／24h 高低）再載行情：REST 被封鎖時仍可發訊號；
         # 用非強制刷新，讓 main.py 排定的錯峰時程（index × 6 秒）生效
         self._load_baseline()
-        await asyncio.to_thread(self.refresh_market_data, False)
+        self._schedule_refresh()
         async with websockets.connect(
             uri,
             open_timeout=20,
@@ -2075,7 +1878,7 @@ class OrderflowEngine:
                         return
                     self._last_msg_at = time.monotonic()
                     if time.monotonic() >= self._next_refresh_at:
-                        await asyncio.to_thread(self.refresh_market_data, False)
+                        self._schedule_refresh()
                     # 上下文缺失/過舊时排入單飛修復佇列（不在此處直接發請求）
                     need_heal = (
                         (self.context is None and not self.bars.ready())
@@ -2101,7 +1904,8 @@ class OrderflowEngine:
                         continue
                     signal = self.process_trade(event)
                     if signal is not None:
-                        await self._dispatch(signal)
+                        # 5 秒聚合：相關標的同時觸發時只派最高分那一個
+                        CANDIDATE_AGGREGATOR.submit(signal.score, signal, self._enqueue_dispatch)
             finally:
                 self._connected = False
 

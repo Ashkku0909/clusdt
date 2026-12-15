@@ -237,6 +237,52 @@ class LocalBarAggregator:
         dirty, self._dirty = self._dirty, set()
         return dirty
 
+    # --- anchored structural levels ----------------------------------- #
+    def daily_levels(self) -> dict[str, float]:
+        """Anchored UTC daily high/low + previous-day high/low (PDH/PDL)."""
+        closed = self._series["1d"]
+        forming = self._current.get("1d")
+        out = {"daily_high": 0.0, "daily_low": 0.0, "pdh": 0.0, "pdl": 0.0}
+        if closed:
+            out["pdh"] = closed[-1].h
+            out["pdl"] = closed[-1].l
+        if forming is not None:
+            out["daily_high"], out["daily_low"] = forming.h, forming.l
+        elif closed:
+            out["daily_high"], out["daily_low"] = closed[-1].h, closed[-1].l
+        return out
+
+    def swing_pivots(self, lookback: int = 24, wing: int = 2) -> tuple[float, float]:
+        """Most recent confirmed 4H fractal pivots (high, low) within `lookback` bars."""
+        bars = list(self._series["4h"])[-lookback:]
+        if len(bars) < wing * 2 + 1:
+            return 0.0, 0.0
+        pivot_high = 0.0
+        pivot_low = 0.0
+        for i in range(len(bars) - 1 - wing, wing - 1, -1):
+            b = bars[i]
+            if all(b.h > bars[j].h for j in range(i - wing, i + wing + 1) if j != i):
+                pivot_high = b.h
+                break
+        for i in range(len(bars) - 1 - wing, wing - 1, -1):
+            b = bars[i]
+            if all(b.l < bars[j].l for j in range(i - wing, i + wing + 1) if j != i):
+                pivot_low = b.l
+                break
+        if pivot_high <= 0.0:
+            pivot_high = max(b.h for b in bars)
+        if pivot_low <= 0.0:
+            pivot_low = min(b.l for b in bars)
+        return pivot_high, pivot_low
+
+    def anchored_levels(self) -> dict[str, float]:
+        """All anchored levels in one call (daily / PDH-PDL / 4H swing pivots)."""
+        levels = dict(self.daily_levels())
+        swing_high, swing_low = self.swing_pivots()
+        levels["swing_high"] = swing_high
+        levels["swing_low"] = swing_low
+        return levels
+
     def marks(self) -> dict[str, int]:
         """Lightweight checkpoint for persistence."""
         return {interval: (self._series[interval][-1].t if self._series[interval] else 0)

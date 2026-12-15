@@ -36,9 +36,11 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Header, HTTPException
 
 from binance_orderflow import (
+    CANDIDATE_AGGREGATOR,
     CONTEXT_HEALER,
     SEED_STALE_DAYS,
     AlertBudget,
+    BucketGate,
     OrderflowEngine,
     RestGate,
     dump_baseline_seed,
@@ -179,6 +181,8 @@ async def _start_orderflow_engine() -> None:
     dispatcher = shared_dispatcher(cfg)
     budget = AlertBudget(cfg.orderflow_max_alerts_per_hour)
     gate = RestGate()
+    bucket_gate = BucketGate(cfg.orderflow_min_gap_sec)
+    CANDIDATE_AGGREGATOR.ensure_started()
     symbols = list(cfg.binance_symbols)
     stagger = float(getattr(cfg, "orderflow_context_stagger_sec", 6.0))
     CONTEXT_HEALER.configure(float(getattr(cfg, "orderflow_heal_interval_sec", 8.0)))
@@ -186,7 +190,7 @@ async def _start_orderflow_engine() -> None:
     engines: list[OrderflowEngine] = []
     started: list[str] = []
     for index, code in enumerate(symbols):
-        engine = OrderflowEngine(cfg, dispatcher, symbol=code, budget=budget, gate=gate)
+        engine = OrderflowEngine(cfg, dispatcher, symbol=code, budget=budget, gate=gate, bucket_gate=bucket_gate)
         # 冷啟動錯峰：23 個標的的 REST 刷新 / 上下文依 index 拉開，避免同時打爆權重
         delay = index * stagger
         engine._next_refresh_at = time.monotonic() + delay

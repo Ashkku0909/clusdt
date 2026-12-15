@@ -189,3 +189,91 @@ class ContextHealer:
 
 
 CONTEXT_HEALER = ContextHealer()
+
+
+# --------------------------------------------------------------------- #
+# Split global cooldown (crypto vs commodities)
+# --------------------------------------------------------------------- #
+class BucketGate:
+    """Independent global min-gap per asset bucket (crypto / commodities).
+
+    Correlated crypto majors firing together should suppress each other, but a
+    gold setup should never be blocked by a BTC setup.
+    """
+
+    def __init__(self, min_gap_sec: float) -> None:
+        self.min_gap_sec = float(min_gap_sec)
+        self._lock = threading.Lock()
+        self._last: dict[str, float] = {}
+
+    def allow(self, bucket: str, clock: float) -> bool:
+        with self._lock:
+            return (clock - self._last.get(bucket, -1.0e9)) >= self.min_gap_sec
+
+    def mark(self, bucket: str, clock: float) -> None:
+        with self._lock:
+            self._last[bucket] = max(self._last.get(bucket, -1.0e9), clock)
+
+    def remaining(self, bucket: str, clock: float) -> float:
+        with self._lock:
+            return max(0.0, self.min_gap_sec - (clock - self._last.get(bucket, -1.0e9)))
+
+
+# --------------------------------------------------------------------- #
+# 5-second cross-symbol candidate aggregation buffer
+# --------------------------------------------------------------------- #
+class CandidateAggregator:
+    """Hold candidates for `window_sec`, then dispatch only the best-scored one.
+
+    When correlated symbols (e.g. BTC + ETH + SOL) fire within the same burst,
+    subscribers should get a single highest-conviction card, not three.
+    """
+
+    def __init__(self, window_sec: float = 5.0) -> None:
+        self.window_sec = float(window_sec)
+        self._lock = threading.Lock()
+        self._pending: list[tuple[int, float, object, object]] = []
+        self._task = None
+        self.dispatched = 0
+        self.dropped = 0
+
+    def submit(self, score: int, signal, enqueue_fn) -> None:
+        with self._lock:
+            self._pending.append((int(score), time.monotonic(), signal, enqueue_fn))
+
+    def flush(self):
+        """Take the highest-scored pending candidate; drop the rest."""
+        with self._lock:
+            if not self._pending:
+                return None
+            best = max(self._pending, key=lambda row: row[0])
+            self.dropped += len(self._pending) - 1
+            self._pending.clear()
+        return best
+
+    async def _run(self) -> None:
+        import asyncio
+
+        while True:
+            await asyncio.sleep(self.window_sec)
+            best = self.flush()
+            if best is not None:
+                _, _, signal, enqueue_fn = best
+                try:
+                    enqueue_fn(signal)
+                    self.dispatched += 1
+                except Exception:  # noqa: BLE001 - aggregator loop must not die
+                    log.exception("候選聚合器派發失敗")
+
+    def ensure_started(self) -> None:
+        import asyncio
+
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run())
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._pending)
+
+
+CANDIDATE_AGGREGATOR = CandidateAggregator(window_sec=5.0)

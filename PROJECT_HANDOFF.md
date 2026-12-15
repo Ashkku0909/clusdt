@@ -190,3 +190,21 @@ Expected volume: a handful of swing cards per day, each with a 3-tier exit plan 
 - Hot loop: removed per-tick `datetime.now(timezone.utc)`; `process_trade` benchmarked at ~69k ticks/s (desktop) / ~2.8MB traced memory per engine.
 
 **Tests**: `tests/` (25 pytest cases) — LocalBarAggregator + indicators, O(1) FlowWindow, 3-tier degradation, degraded grading neutrality, simulated 48h REST ban.
+
+---
+
+## 14. 2026-12-15 — Phase 2.5 hardening + Phase 3 (modular split + signal accuracy)
+
+**Phase 2.5 — dispatch decoupling + Tier-1 ceiling**
+- `grade_signal(..., degraded=True)` no longer applies stale-context age penalties (−10 / −15): 1h/4h/1d frames come from live WS bars, not the REST timestamp. Strong momentum still scores 100 → Grade A reachable in Tier 1; mediocre setup (only 1h aligned, ADX 20) scores 77 → B.
+- WS read loop never blocks: `_consume_stream` only enqueues; bounded `asyncio.Queue(maxsize=64)` + single `_dispatch_worker` per engine; overflow drops the oldest signal. REST refresh is fire-and-forget (`_schedule_refresh`), repaired by `CONTEXT_HEALER`.
+
+**Phase 3 — pure modules + accuracy**
+- `detectors.py`: 5 stateless detectors (`sweep`/`momentum`/`absorption`/`divergence`/`vwap`) over `DetectionInputs`; anchored `Level` objects (UTC daily high/low, PDH/PDL, 4H swing pivots from `local_bars.daily_levels()/swing_pivots()`) replace the rolling 24h high/low.
+- `risk_and_grade.py`: `plan_levels` entry/SL/TP math, asset-class distance floors, split grading profiles: Trend (`momentum`, `sweep`: 1h/4h alignment, CVD, ADX≥25, keeps counter-trend hard veto + ADX<18 −20) vs Fade (`vwap`, `absorption`, `divergence`: no ADX chop penalty, no 1d+4h counter-trend veto; `vwap` keeps its 4H SMA200 filter).
+- Passive limit entries for `sweep`/`momentum`: limit anchored to the broken pivot, zone ±0.10×ATR, valid 20 min (`ORDERFLOW_PASSIVE_ENTRIES`, default on).
+- `flow_stats.py`: `RollingZScore` (O(1) incremental mean/σ, `min_samples=20`) replaces static 24h-volume multipliers when warm (`ORDERFLOW_FLOW_Z=3.0`, `ORDERFLOW_FLOW_SAMPLE_SEC=30`), cold start falls back to calibrated thresholds.
+- Anti-crowding dispatch: `runtime.CandidateAggregator` (5 s buffer) dispatches only the highest-scored pending signal; `runtime.BucketGate` splits global min-gap into crypto (`BTC/ETH/SOL/XRP/BNB`) vs commodities (`XAU/XAG/CL`) buckets; `main.py` shares one `BucketGate` across engines.
+- `check_vwap.py` updated to the pure `detect_vwap` + `plan_levels` API.
+
+**Tests**: `tests/test_phase3_signals.py` (+20 cases, 45 total) — Tier-1 ceiling, degraded age-penalty skip, split Trend/Fade grading, anchored daily/PDH/PDL/swing levels, RollingZScore cold-start/threshold/O(1), passive retest zones, bounded non-blocking outbox + worker, 5 s candidate aggregator, split cooldown buckets.
