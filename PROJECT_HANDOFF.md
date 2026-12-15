@@ -171,3 +171,22 @@ Expected volume: a handful of swing cards per day, each with a 3-tier exit plan 
 - **Forward-test the live `vwap` kind against the backtest** — the code path is validated offline (`check_vwap.py`), but no production signal has fired yet; compare realized R against the +0.4R expectation before trusting it with position size.
 - Optional BTC/SOL-specific tuning; more TradFi perps (XPT, XPD, COPPER, NATGAS, QQQ, SPY).
 - Simplified Chinese (简体) variant of the cards if the audience shifts.
+
+---
+
+## 13. 2026-12-15 — Phase 1 & 2 refactor (Render free-tier survival)
+
+**Phase 1 — zero-REST core**
+- `local_bars.py`: `LocalBarAggregator` rolls 1m/1h/4h/1d OHLCV + taker-buy volume straight from `@trade` ticks (O(1) per tick). Seeds from `baseline_seed.json["bars"]` (2,736 bars across 8 symbols).
+- All indicators are now computed from those bars: ATR(14), 4H VWAP + σ, SMA200, ADX/±DI per 1h/4h/1d, CVD — no REST klines required.
+- 3-tier degradation ladder: Tier 0 healthy (min_grade B); Tier 1 REST banned / OI-funding stale → OI/funding neutralised in `grade_signal(..., degraded=True)` and min_grade → A, card shows a degraded tag; Tier 2 cold start (no bar history) → only 4H VWAP, min A, admin warning.
+- REST reduced: kline polling dropped while bars are healthy (snapshot/klines refresh every 4h, `ORDERFLOW_REST_REFRESH_SEC`); context REST only for OI/funding every 2h (`ORDERFLOW_FLOW_META_TTL_SEC`), staggered by main.
+
+**Phase 2 — reliability / concurrency / security**
+- `runtime.py`: RestGate, AlertBudget, ContextHealer, parse_ban_seconds, atomic JSON writes (tmp + os.replace).
+- Unified Telegram dispatcher: single process-wide `shared_dispatcher(cfg)` shared by all engines and the news worker; sends serialised behind a lock so 429 backoff is global.
+- News: `NEWS_DISABLE_BODY_SCRAPE=1` by default (trafilatura runs only if explicitly enabled); HTML fetch capped at 200KB with 5s/10s timeouts.
+- `/status` optional auth via `STATUS_AUTH_TOKEN` (?token= or X-Status-Token); `/health` remains ultra-light for keep-alive pings.
+- Hot loop: removed per-tick `datetime.now(timezone.utc)`; `process_trade` benchmarked at ~69k ticks/s (desktop) / ~2.8MB traced memory per engine.
+
+**Tests**: `tests/` (25 pytest cases) — LocalBarAggregator + indicators, O(1) FlowWindow, 3-tier degradation, degraded grading neutrality, simulated 48h REST ban.

@@ -140,7 +140,8 @@ class Config:
     orderflow_min_sl_pct_majors: float = 1.00
     orderflow_min_tp1_pct_alts: float = 1.20
     orderflow_min_sl_pct_alts: float = 1.40
-    orderflow_flow_meta_ttl_sec: int = 3600  # OI / 資金費率 快取 TTL（降 REST 風險）
+    orderflow_flow_meta_ttl_sec: int = 7200  # OI / 資金費率 快取 TTL（降 REST 風險；60–120 分鐘）
+    orderflow_rest_refresh_sec: int = 14400  # 本地 WS bars 健康時，REST kline 刷新降到 4h 一次
     orderflow_cooldown_sec: int = 7200
     orderflow_ta_refresh_sec: int = 1800
     orderflow_min_gap_sec: int = 2700
@@ -189,6 +190,8 @@ class Config:
     news_headline_prefilter: bool = True  # 先用標題關鍵字粗筛，再花 LLM 評分
     news_score_before_body: bool = True  # 先以標題＋摘要評分，通過才拉全文
     news_max_scrape_per_cycle: int = 6  # 每輪最多拉幾篇全文（保護 trafilatura 與頻寬）
+    news_disable_body_scrape: bool = True  # 預設不抓全文（新聞卡上限 64 字；512MB RAM 保護）
+    status_auth_token: str = ""  # 設置後 /status 需帶 ?token= 或 X-Status-Token
     # CFTC 週度籌碼
     cftc_flow_threshold: int = 0
     cftc_check_interval_sec: int = 1800
@@ -251,7 +254,8 @@ def load_config() -> Config:
         orderflow_min_sl_pct_majors=_env_float("ORDERFLOW_MIN_SL_PCT_MAJORS", 1.00),
         orderflow_min_tp1_pct_alts=_env_float("ORDERFLOW_MIN_TP1_PCT_ALTS", 1.20),
         orderflow_min_sl_pct_alts=_env_float("ORDERFLOW_MIN_SL_PCT_ALTS", 1.40),
-        orderflow_flow_meta_ttl_sec=_env_int("ORDERFLOW_FLOW_META_TTL_SEC", 3600),
+        orderflow_flow_meta_ttl_sec=_env_int("ORDERFLOW_FLOW_META_TTL_SEC", 7200),
+        orderflow_rest_refresh_sec=_env_int("ORDERFLOW_REST_REFRESH_SEC", 14400),
         orderflow_cooldown_sec=_env_int("ORDERFLOW_COOLDOWN_SEC", 7200),
         orderflow_ta_refresh_sec=_env_int("ORDERFLOW_TA_REFRESH_SEC", 1800),
         orderflow_min_gap_sec=_env_int("ORDERFLOW_MIN_GAP_SEC", 2700),
@@ -293,6 +297,8 @@ def load_config() -> Config:
         news_headline_prefilter=_env_bool("NEWS_HEADLINE_PREFILTER", True),
         news_score_before_body=_env_bool("NEWS_SCORE_BEFORE_BODY", True),
         news_max_scrape_per_cycle=_env_int("NEWS_MAX_SCRAPE_PER_CYCLE", 6),
+        news_disable_body_scrape=_env_bool("NEWS_DISABLE_BODY_SCRAPE", True),
+        status_auth_token=_env("STATUS_AUTH_TOKEN", ""),
         cftc_flow_threshold=_env_int("CFTC_FLOW_THRESHOLD", 0),
         cftc_check_interval_sec=_env_int("CFTC_CHECK_INTERVAL_SEC", 1800),
     )

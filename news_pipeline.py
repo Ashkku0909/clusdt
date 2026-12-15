@@ -678,8 +678,11 @@ def run_news_cycle(
                     continue
 
         # --- 步驟 3：通過才拉取全文（僅供卡片內容，不再影響是否推送）---
+        # Render 免費層 512MB RAM：預設不跑 trafilatura 全文擷取（卡片上限 64 字，
+        # 全文幾乎用不到）。要開啟請設 NEWS_DISABLE_BODY_SCRAPE=0。
         paragraphs: list[str] = []
-        if scrapes < max_scrapes:
+        scrape_enabled = not getattr(cfg, "news_disable_body_scrape", True)
+        if scrape_enabled and scrapes < max_scrapes:
             scrapes += 1
             log.info("處理新聞：%s（%.1f 分鐘前）", item.title[:70], entry.age_minutes)
             paragraphs = scrape_article(

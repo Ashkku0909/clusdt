@@ -1,4 +1,4 @@
-"""幣安 USDT-M 合約即時訂單流引擎（多標的；100% 確定性、零 LLM）。
+﻿"""幣安 USDT-M 合約即時訂單流引擎（多標的；100% 確定性、零 LLM）。
 
 支援標的（BINANCE_SYMBOLS，逗號分隔）：
     CL 原油（CLUSDT）、BTC、ETH、SOL、XRP、LINK、ENA、XAU 黃金（TRADIFI）、XAG 白銀（TRADIFI）
@@ -72,6 +72,7 @@ from typing import Deque, Iterable
 import requests
 import websockets
 
+from local_bars import LocalBarAggregator, adx_from_bars, atr_from_bars
 from market_context import (
     GRADE_RANK,
     FrameContext,
@@ -82,6 +83,15 @@ from market_context import (
     load_context_cache,
     save_context_cache,
     trend_zh,
+)
+from runtime import (
+    CONTEXT_HEALER,
+    AlertBudget,
+    ContextHealer,
+    RestGate,
+    atomic_write_json,
+    atomic_write_text,
+    parse_ban_seconds,
 )
 
 log = logging.getLogger(__name__)
@@ -259,6 +269,7 @@ class OrderflowSignal:
     vwap: float = 0.0
     vwap_sigma: float = 0.0
     spot_price: float = 0.0
+    degraded: bool = False  # Tier 1: REST/OI/費率不可用（已中性計分）
 
 
 @dataclass(slots=True, frozen=True)
@@ -602,6 +613,8 @@ def format_orderflow_alert(signal: OrderflowSignal) -> str:
         )
     else:
         lines.append("⏱ 執行紀律：60 分鐘內未進場、或未成交前已觸及 TP1 則取消掛單")
+    if getattr(signal, "degraded", False):
+        lines.append("⚠️ 降級模式：OI／資金費率不可用（已中性計分，門檻提高至 A 級）")
     lines.append("━━━━━━━━━━━━━━━━━━")
     return "\n".join(lines)
 
@@ -609,139 +622,6 @@ def format_orderflow_alert(signal: OrderflowSignal) -> str:
 # --------------------------------------------------------------------- #
 # 訂單流引擎
 # --------------------------------------------------------------------- #
-class RestGate:
-    """跨標的共享 REST 熔斷：任一標的遇到 418/429，全體暫停到封鎖結束。
-
-    沒有這層時，23 個引擎會各自每 60 秒重試，把 Binance 的封鎖時間不斷延長。
-    """
-
-    def __init__(self, default_ban_sec: float = 600.0) -> None:
-        self._lock = threading.Lock()
-        self._blocked_until = 0.0
-        self._last_ban_at = 0.0
-        self.default_ban_sec = default_ban_sec
-
-    def blocked(self) -> bool:
-        with self._lock:
-            return time.monotonic() < self._blocked_until
-
-    def remaining(self) -> float:
-        with self._lock:
-            return max(0.0, self._blocked_until - time.monotonic())
-
-    def block_for(self, seconds: float) -> None:
-        with self._lock:
-            self._blocked_until = max(self._blocked_until, time.monotonic() + max(60.0, float(seconds)))
-            self._last_ban_at = time.monotonic()
-
-    def recent_ban(self, within_sec: float = 7200.0) -> bool:
-        """過去 N 秒內是否曾被封鎖（用於放寬上下文容忍度）。"""
-        with self._lock:
-            return self._last_ban_at > 0 and (time.monotonic() - self._last_ban_at) <= within_sec
-
-
-def parse_ban_seconds(exc: Exception, default: float = 600.0) -> float | None:
-    """從 418/429 錯誤訊息解析「banned until <epoch ms>」，回傳需要暫停的秒數。"""
-    message = str(exc)
-    lowered = message.lower()
-    if "418" not in message and "429" not in message and "banned" not in lowered and "too many requests" not in lowered:
-        return None
-    match = re.search(r"banned until (\d{10,})", message)
-    if match:
-        try:
-            until = int(match.group(1)) / 1000.0
-            return max(60.0, min(6 * 3600.0, until - time.time() + 30.0))
-        except (TypeError, ValueError):
-            pass
-    return default
-
-
-class AlertBudget:
-    """全域警報預算（所有標的共用；防止多標的同時刷頻）。"""
-
-    def __init__(self, max_per_hour: int) -> None:
-        self.max_per_hour = max(0, int(max_per_hour))
-        self._sent: Deque[float] = deque()
-
-    def allow(self, clock: float) -> bool:
-        """在 1 小時滾動窗內保留一個名額；超過上限回傳 False（0 = 不限）。"""
-        if self.max_per_hour <= 0:
-            return True
-        while self._sent and clock - self._sent[0] > 3600.0:
-            self._sent.popleft()
-        if len(self._sent) >= self.max_per_hour:
-            return False
-        self._sent.append(clock)
-        return True
-
-
-class ContextHealer:
-    """單飛上下文修復佇列。
-
-    Render 冷啟動或 418 解封後，23 個引擎同時打 REST 會立刻再次被封。
-    這裡把「缺上下文」的標的排進同一個佇列，一次只修一個、固定間隔（預設 8 秒），
-    全部 23 個標的在約 3 分鐘內確定修好，且總併發量永遠是 1。
-    """
-
-    def __init__(self, interval_sec: float = 8.0) -> None:
-        self.interval_sec = max(2.0, float(interval_sec))
-        self._lock = threading.Lock()
-        self._pending: dict[str, "OrderflowEngine"] = {}
-        self._next_at = 0.0
-        self._started = False
-        self.repaired = 0
-
-    def configure(self, interval_sec: float) -> None:
-        self.interval_sec = max(2.0, float(interval_sec))
-
-    def request(self, engine: "OrderflowEngine") -> None:
-        with self._lock:
-            self._pending.setdefault(engine.symbol, engine)
-            if self._started:
-                return
-            self._started = True
-        threading.Thread(target=self._loop, name="context-healer", daemon=True).start()
-
-    def size(self) -> int:
-        with self._lock:
-            return len(self._pending)
-
-    def pending_symbols(self) -> list[str]:
-        with self._lock:
-            return list(self._pending)
-
-    def _loop(self) -> None:
-        while True:
-            time.sleep(1.0)
-            try:
-                self.step()
-            except Exception:  # noqa: BLE001 - 背景執行緒不可中斷
-                log.debug("上下文修復迴圈例外", exc_info=True)
-
-    def step(self) -> None:
-        """處理佇列中的下一個標的（若已到間隔時間）。"""
-        now = time.monotonic()
-        if now < self._next_at:
-            return
-        with self._lock:
-            if not self._pending:
-                return
-            symbol = next(iter(self._pending))
-            engine = self._pending.pop(symbol)
-        if engine.gate.blocked():
-            # 限流中：稍後再排，不要浪費請求
-            self._next_at = now + 15.0
-            self.request(engine)
-            return
-        self._next_at = now + self.interval_sec
-        engine._refresh_context(force=True)
-        if engine.context is None:
-            self.request(engine)
-        else:
-            self.repaired += 1
-
-
-CONTEXT_HEALER = ContextHealer()
 
 
 class OrderflowEngine:
@@ -851,6 +731,17 @@ class OrderflowEngine:
         # WS 秒級成交流 → 60 根 1 分鐘 K（零 REST 的即時 1h CVD / 趨勢）
         self._minute_bars: Deque[dict] = deque(maxlen=61)
 
+        # --- WS-native OHLCV/CVD aggregator (zero-REST core, Phase 1) ---
+        # 1m/1h/4h/1d bars are rolled straight from @trade ticks and seeded from
+        # `baseline_seed.json["bars"]`, so ATR/VWAP/SMA/ADX/CVD no longer depend
+        # on REST klines.  A 72h 418 ban can no longer starve the engine.
+        self.bars = LocalBarAggregator(self.symbol)
+        self._local_bars_seeded = False
+        self._flow_meta_at: float = 0.0        # epoch of last OK OI/funding fetch
+        self._degradation_tier: int = 0
+        self._last_admin_alert_at: float = 0.0
+        self.rest_refresh_sec = float(getattr(cfg, "orderflow_rest_refresh_sec", 14400.0))
+
         self.stats: dict[str, float] = {
             "trades": 0,
             "single_blocks": 0,
@@ -915,8 +806,11 @@ class OrderflowEngine:
             }
         try:
             BASELINE_DIR.mkdir(parents=True, exist_ok=True)
-            self._baseline_path().write_text(json.dumps(payload), encoding="utf-8")
-        except OSError as exc:  # noqa: BLE001 - 快取失敗不影響主流程
+            bars_dump = self.bars.dump() if self._local_bars_seeded else None
+            if bars_dump:
+                payload["bars"] = bars_dump
+            atomic_write_json(self._baseline_path(), payload)
+        except Exception as exc:  # noqa: BLE001 - 快取失敗不影響主流程
             log.debug("%s 基準快取寫入失敗：%s", self.symbol, exc)
 
     def _load_baseline(self) -> None:
@@ -931,7 +825,8 @@ class OrderflowEngine:
         now = datetime.now(timezone.utc)
         need_atr = not self.atr or self.atr <= 0
         need_snap = self.snapshot is None
-        if not (need_atr or need_snap):
+        need_bars = not self._local_bars_seeded
+        if not (need_atr or need_snap or need_bars):
             return
         for path, is_seed in ((self._baseline_path(), False), (BASELINE_SEED_PATH, True)):
             try:
@@ -945,6 +840,22 @@ class OrderflowEngine:
             atr_limit = BASELINE_SEED_MAX_AGE_SEC if is_seed else BASELINE_MAX_AGE_SEC
             snap_limit = SNAPSHOT_SEED_MAX_AGE_SEC if is_seed else SNAPSHOT_CACHE_MAX_AGE_SEC
             applied = False
+
+            # --- WS-native bar history (seed / disk cache) ---
+            # 即使 ATR 与 snapshot 已过期，K 线历史仍然有价值：rolling 指标
+            # （SMA200、VWAP σ、ADX）不需要“新”，只需要“真实”。
+            if need_bars and isinstance(payload.get("bars"), dict):
+                loaded = self.bars.load_seed(payload["bars"])
+                if loaded:
+                    self._local_bars_seeded = True
+                    applied = True
+                    log.info(
+                        "%s 已載入 %s 根歷史 K 線（%s）→ 支援零 REST 指標",
+                        self.symbol,
+                        loaded,
+                        label,
+                    )
+                    self._recompute_from_bars()
 
             if need_atr and not self.atr:
                 try:
@@ -1073,10 +984,15 @@ class OrderflowEngine:
         try:
             try:
                 snapshot = fetch_snapshot(self.session, self.symbol)
-                rows = fetch_klines(
-                    self.session, self.symbol, self.kline_interval, self._kline_limit()
-                )
-                atr = compute_atr(rows, self.atr_period)
+                if self.bars.ready():
+                    # K 線已由 WS bars 自給自足 → 不再打 klines REST（Phase 1）
+                    rows: list[list] = []
+                    atr = self.atr or 0.0
+                else:
+                    rows = fetch_klines(
+                        self.session, self.symbol, self.kline_interval, self._kline_limit()
+                    )
+                    atr = compute_atr(rows, self.atr_period)
             except Exception as exc:  # noqa: BLE001 - 保留舊基準繼續運作
                 self._refresh_failures += 1
                 ban = parse_ban_seconds(exc, self.gate.default_ban_sec)
@@ -1111,7 +1027,9 @@ class OrderflowEngine:
             self._refresh_context()
             self._refresh_failures = 0
             self._baseline_warned = False
-            self._next_refresh_at = time.monotonic() + self.ta_refresh_sec
+            # zero-REST 模式：本地 bars 健康時，kline/snapshot 刷新降到 4h 一次
+            interval = self.rest_refresh_sec if self.bars.ready() else self.ta_refresh_sec
+            self._next_refresh_at = time.monotonic() + interval
             log.info(
                 "行情基準已更新：%s 現價 $%.2f｜24h %.2f–%.2f｜ATR(%s,%d) $%.2f",
                 self.symbol,
@@ -1126,12 +1044,14 @@ class OrderflowEngine:
             self._refresh_lock.release()
 
     def _effective_min_grade(self) -> str:
-        """種子檔過期時提高門檻到 A：舊的 24h 高低點只能當參考，不配發普通訊號。
+        """依降級層級調整訊號門檻。
 
-        這比「整檔消失」好得多——全盲會讓頻道直接停擺（訂閱者會以為機器人掛了），
-        而 A 級門檻（82 分）配合 1d/4h 順向 + CVD 同向，已經能擋掉大部分噪音。
+        - Tier 0（健康）：組態預設（B）
+        - Tier 1（REST 被封 / OI・費率過期）：OI/費率已中性化 → 升到 A 級補償
+        - Tier 2（冷啟動，本地 K 線不足）：A 級，且只允許 VWAP 訊號
+        - 種子過期（>SEED_STALE_DAYS）：A 級
         """
-        if self._seed_age_days > SEED_STALE_DAYS:
+        if self._degradation_tier >= 1 or self.degradation_tier() >= 1 or self._seed_age_days > SEED_STALE_DAYS:
             return "A"
         return self.min_grade
 
@@ -1206,17 +1126,27 @@ class OrderflowEngine:
         )
 
     def _refresh_context(self, force: bool = False) -> None:
-        """抓取多周期上下文；遇 418/429 交由共享熔斷器，不再自行重試。"""
+        """抓取 OI / 資金費率（可選加分項）。
+
+        Phase 1：1h/4h/1d 的價格衍生幀已由本地 WS bars 計算，因此 REST 只在
+        `flow_meta_ttl` 到期時抓一次 OI/費率（預設 2h，且由 main.py 錯峰）。
+        REST 完全被封時這裡直接跳過，訊號照發（Tier 1）。
+        """
         if self.gate.blocked():
             return
         now = time.monotonic()
         if not force and now < self._next_context_at:
             return
+        include_flow = time.monotonic() >= self._next_flow_meta_at and not self.gate.blocked()
+        if not include_flow and self.bars.ready():
+            # bars 已經提供所有價格幀；OI/費率還沒到刷新時間 → 不需要打 REST
+            self._next_context_at = time.monotonic() + 300.0
+            return
         try:
-            include_flow = time.monotonic() >= self._next_flow_meta_at and not self.gate.blocked()
             context = fetch_market_context(self.session, self.symbol, include_flow=include_flow)
             if include_flow:
                 self._next_flow_meta_at = time.monotonic() + self.flow_meta_ttl
+                self._flow_meta_at = time.time()
         except Exception as exc:  # noqa: BLE001 - 上下文失敗不阻塞交易
             ban = parse_ban_seconds(exc, self.gate.default_ban_sec)
             if ban is not None:
@@ -1299,6 +1229,90 @@ class OrderflowEngine:
     # ------------------------------------------------------------------ #
     # WS 原生微觀結構（零 REST：60 根 1 分鐘 K → 即時 1h CVD / 趨勢）
     # ------------------------------------------------------------------ #
+    # ------------------------------------------------------------------ #
+    # WS-native bars → indicators (zero REST)
+    # ------------------------------------------------------------------ #
+    def _frames_from_bars(self) -> dict[str, FrameContext]:
+        """1h/4h/1d FrameContext built purely from in-memory WS bars."""
+        frames: dict[str, FrameContext] = {}
+        for interval in ("1h", "4h", "1d"):
+            bars = self.bars.closed(interval)
+            if len(bars) < 30:
+                continue
+            adx, plus_di, minus_di = adx_from_bars(bars, 14)
+            if adx <= 0:
+                continue
+            if adx >= 25 and plus_di > minus_di:
+                trend = "up"
+            elif adx >= 25 and minus_di > plus_di:
+                trend = "down"
+            else:
+                trend = "range"
+            ref = bars[-120] if len(bars) >= 120 else bars[0]
+            move = (bars[-1].c - ref.c) / ref.c * 100.0 if ref.c else 0.0
+            frames[interval] = FrameContext(
+                interval=interval,
+                adx=adx,
+                plus_di=plus_di,
+                minus_di=minus_di,
+                atr=atr_from_bars(bars, 14),
+                cvd_usd=self.bars.cvd(interval, 20),
+                price_change_pct=move,
+                trend=trend,
+            )
+        return frames
+
+    def _recompute_from_bars(self) -> None:
+        """Refresh ATR / VWAP σ / SMA200 / synthetic snapshot from WS bars.
+
+        Called once whenever a bar closes — never per tick.
+        """
+        bars4h = self.bars.closed("4h")
+        if len(bars4h) >= self.atr_period + 1:
+            atr = atr_from_bars(bars4h, self.atr_period)
+            if atr > 0:
+                self.atr = atr
+        if self.enable_vwap and len(bars4h) >= self.vwap_window:
+            vwap, sigma = self.bars.vwap_bands("4h", self.vwap_window)
+            trend = self.bars.sma("4h", self.vwap_trend_ma)
+            if vwap > 0 and sigma > 0:
+                self.vwap, self.vwap_sigma = vwap, sigma
+                self.vwap_at = time.time()
+            if trend > 0:
+                self.vwap_trend = trend
+        if self.snapshot is None:
+            synth = self.bars.synth_snapshot(self.symbol)
+            if synth:
+                self.snapshot = MarketSnapshot(
+                    symbol=self.symbol,
+                    last_price=synth["last_price"],
+                    high_24h=synth["high_24h"],
+                    low_24h=synth["low_24h"],
+                    quote_volume_24h=synth["quote_volume_24h"],
+                    trade_count_24h=0,
+                    fetched_at=datetime.now(timezone.utc),
+                )
+                self.apply_calibration(self.snapshot)
+                self._baseline_warned = False
+                log.info(
+                    "%s 已用 WS K 線自建 24h 基準：%.4f–%.4f（零 REST）",
+                    self.symbol,
+                    self.snapshot.low_24h,
+                    self.snapshot.high_24h,
+                )
+
+    def degradation_tier(self) -> int:
+        """0 = healthy; 1 = REST banned / OI-funding stale; 2 = cold start (no local bars)."""
+        bars_ready = self.bars.ready(min_4h=self.vwap_window + 5)
+        if not bars_ready:
+            return 2
+        flow_fresh = (
+            self._flow_meta_at > 0 and (time.time() - self._flow_meta_at) < 7200.0
+        )
+        if self.gate.blocked() or not flow_fresh:
+            return 1
+        return 0
+
     def _update_minute_bar(self, event: TradeEvent) -> None:
         minute = event.trade_time_ms // 60_000
         bar = self._minute_bars[-1] if self._minute_bars else None
@@ -1363,20 +1377,46 @@ class OrderflowEngine:
         return self.context_max_age_sec
 
     def _effective_context(self) -> tuple[MarketContext | None, float | None]:
-        """回傳（宏觀 4h/1d + 即時 WS 1h 的合成上下文, 宏觀資料年齡秒）。"""
+        """回傳（合成上下文, 宏觀資料年齡秒）。
+
+        Phase 1：1h/4h/1d 帧优先来自 WS-native bars（永不过期）。
+        REST 宏觀上下文只提供 OI/资金费率等「锦上添花」字段；若 REST 被封
+        而本地 bars 已有足够历史，就用中性 OI/费率合成一份上下文 —— 这就是
+        3 级降级阶梯的 Tier 1，解决 2026-12-15 的 34–59 小时「上下文饿死」。
+        """
+        live_frames = self._frames_from_bars()
         context = self.context
         if context is None:
             self._restore_cached_context()
             context = self.context
-        if context is None:
-            return None, None
-        age = (datetime.now(timezone.utc) - context.fetched_at).total_seconds()
-        live = self._live_1h_frame()
-        if live is not None:
-            frames = dict(context.frames)
-            frames["1h"] = live
-            context = replace(context, frames=frames)
-        return context, age
+        if context is not None:
+            age = (datetime.now(timezone.utc) - context.fetched_at).total_seconds()
+            if live_frames:
+                frames = dict(context.frames)
+                frames.update(live_frames)
+                context = replace(context, frames=frames)
+                if set(live_frames) >= {"1h", "4h", "1d"}:
+                    # 所有價格衍生幀都來自即時 WS bars → 上下文視為新鮮，
+                    # 年齡只對 OI/資金費率有意義（那部分由 Tier 1 降級處理）。
+                    age = 0.0
+            return context, age
+        if live_frames:
+            # Tier 1 synthetic context: WS bars provide all price-derived frames;
+            # OI / funding are neutralised (no REST dependency).
+            synthetic = MarketContext(
+                symbol=self.symbol,
+                price=self.snapshot.last_price if self.snapshot is not None else 0.0,
+                funding_rate=0.0,
+                oi_now_usd=0.0,
+                oi_change_15m_pct=0.0,
+                oi_change_1h_pct=0.0,
+                oi_matrix="neutral",
+                oi_matrix_label="持倉中性（REST 不可用）",
+                frames=live_frames,
+                fetched_at=datetime.now(timezone.utc),
+            )
+            return synthetic, 0.0
+        return None, None
 
     # ------------------------------------------------------------------ #
     # 純邏輯：逐筆成交 → 訊號判斷（可離線單元測試）
@@ -1402,6 +1442,10 @@ class OrderflowEngine:
         self.win_momentum.add(event)
         self.win_div.add(event)
         self._update_minute_bar(event)
+        # WS-native bars: O(1) per tick; indicators recomputed only when a bar closes
+        self.bars.on_trade(event.trade_time_ms, event.price, event.qty, event.taker_buy)
+        if self.bars.take_dirty():
+            self._recompute_from_bars()
         self.stats["max_buy_flow"] = max(self.stats["max_buy_flow"], self.win_sweep.buy)
         self.stats["max_sell_flow"] = max(self.stats["max_sell_flow"], self.win_sweep.sell)
 
@@ -1414,6 +1458,9 @@ class OrderflowEngine:
         if window_flow >= self.window_usd and prev_flow < self.window_usd:
             self.stats["window_triggers"] += 1
 
+        if self.snapshot is None:
+            # zero-REST 自救：用本地 1h bars 合成 24h 基準（不再因 REST 封鎖而永久停擺）
+            self._recompute_from_bars()
         if self.snapshot is None or self.atr is None or self.atr <= 0:
             # 只提示一次，避免開盤瞬間每筆觸發都刷 WARNING
             if not self._baseline_warned:
@@ -1422,7 +1469,8 @@ class OrderflowEngine:
             return None
 
         # --- 基準過期保證（沿用磁碟快取時會在 30 分鐘後提示）---
-        age = (datetime.now(timezone.utc) - self.snapshot.fetched_at).total_seconds()
+        # time.time() instead of datetime.now(): this runs on every tick.
+        age = time.time() - self.snapshot.fetched_at.timestamp()
         if age > 1800 and time.time() - self._last_stale_warn >= 300:
             self._last_stale_warn = time.time()
             log.warning(
@@ -1446,11 +1494,39 @@ class OrderflowEngine:
             return None
 
         clock = now if now is not None else time.monotonic()
+        tier = self.degradation_tier()
+        self._degradation_tier = tier
+        if tier == 2:
+            self._notify_cold_start()
         for candidate in self._build_candidates(event):
+            # Tier 2 (cold start): 短窗口流動訊號沒有可靠的歷史位置，只允許 4H VWAP
+            if tier == 2 and candidate.kind != "vwap":
+                continue
             signal = self._finalize(candidate, event, clock)
             if signal is not None:
                 return signal
         return None
+
+    def _notify_cold_start(self) -> None:
+        """Tier 2：本地 K 線歷史不足（冷啟動）。每 30 分鐘最多通知一次管理員。"""
+        now = time.time()
+        if now - self._last_admin_alert_at < 1800.0 or self.dispatcher is None:
+            return
+        self._last_admin_alert_at = now
+        log.warning(
+            "%s 冷啟動降級（Tier 2）：本地 K 線歷史不足，僅允許 VWAP 訊號；"
+            "請執行 `python main.py --dump-baseline` 補充 bars 歷史",
+            self.symbol,
+        )
+        text = (
+            f"⚠️ 系統提示：{symbol_label(self.symbol)} 冷啟動降級（Tier 2）\n"
+            "本地 K 線歷史不足，僅發 A 級 VWAP 訊號。\n"
+            "建議執行 `python main.py --dump-baseline` 重新生成種子檔。"
+        )
+        try:
+            self.dispatcher.send_alert(text, True)  # dry-run: 只寫 log，不推群
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ #
     # 訊號偵測（四類確定性訊號；每筆成交最多發一種）
@@ -1726,7 +1802,11 @@ class OrderflowEngine:
 
         # --- 多周期評級（ADX / CVD / OI / 資金費率；確定性）---
         score, grade, reasons = grade_signal(
-            self.context, direction, candidate.kind, context_age=context_age
+            self.context,
+            direction,
+            candidate.kind,
+            context_age=context_age,
+            degraded=self._degradation_tier >= 1,
         )
         if GRADE_RANK.get(grade, 1) < GRADE_RANK.get(self._effective_min_grade(), 0):
             self.stats["suppressed_grade"] += 1
@@ -1841,6 +1921,7 @@ class OrderflowEngine:
             context_text=context_line(self.context, reasons),
             context_frames=dict(self.context.frames) if self.context is not None else {},
             cvd_aligned=_cvd_aligned(self.context, direction),
+            degraded=self._degradation_tier >= 1,
         )
         self._cooldown_until[direction] = clock + self.cooldown_sec
         self._last_alert_at = clock
@@ -1937,6 +2018,7 @@ class OrderflowEngine:
             vwap=vwap,
             vwap_sigma=sigma,
             spot_price=spot,
+            degraded=self._degradation_tier >= 1,
         )
         self._cooldown_until[candidate.direction] = clock + self.cooldown_sec
         self._last_alert_at = clock
@@ -1995,14 +2077,14 @@ class OrderflowEngine:
                     if time.monotonic() >= self._next_refresh_at:
                         await asyncio.to_thread(self.refresh_market_data, False)
                     # 上下文缺失/過舊时排入單飛修復佇列（不在此處直接發請求）
+                    need_heal = (
+                        (self.context is None and not self.bars.ready())
+                        or (time.time() - self._flow_meta_at > self.flow_meta_ttl)
+                    )
                     if (
                         not self.gate.blocked()
                         and time.monotonic() >= self._next_context_at
-                        and (
-                            self.context is None
-                            or (datetime.now(timezone.utc) - self.context.fetched_at).total_seconds()
-                            > self.context_max_age_sec
-                        )
+                        and need_heal
                     ):
                         CONTEXT_HEALER.request(self)
                         self._next_context_at = time.monotonic() + 120.0
@@ -2084,6 +2166,11 @@ class OrderflowEngine:
             "context_age_sec": context_age,
             "seed_age_days": round(self._seed_age_days, 1) if self._seed_age_days else 0.0,
             "min_grade_effective": self._effective_min_grade(),
+            "degradation_tier": self._degradation_tier,
+            "local_bars": {k: self.bars.closed_count(k) for k in ("1h", "4h", "1d")},
+            "flow_meta_age_sec": (
+                round(time.time() - self._flow_meta_at, 0) if self._flow_meta_at else None
+            ),
             "vwap": round(self.vwap, 6) if self.vwap else None,
             "vwap_sigma": round(self.vwap_sigma, 6) if self.vwap_sigma else None,
             "vwap_upper": (
@@ -2158,6 +2245,37 @@ def parse_trade(data: dict) -> TradeEvent:
 # --------------------------------------------------------------------- #
 # CLI 輔助（--orderflow / --ws-test）
 # --------------------------------------------------------------------- #
+def _fetch_seed_bars(session: requests.Session, symbol: str) -> dict[str, list[list]]:
+    """Fetch compact closed-bar history for the zero-REST core.
+
+    Returns {"1h": [...], "4h": [...], "1d": [...]} where each row is
+    [t, o, h, l, c, v, qv, tbv] and the still-forming bar is dropped.
+    """
+    out: dict[str, list[list]] = {}
+    limits = {"1h": 60, "4h": 225, "1d": 60}
+    for interval, limit in limits.items():
+        rows = fetch_klines(session, symbol, interval, limit)
+        if len(rows) > 1:
+            rows = rows[:-1]  # drop the forming bar (no look-ahead in the seed)
+        compact: list[list] = []
+        for row in rows:
+            try:
+                compact.append([
+                    int(row[0]),
+                    round(float(row[1]), 8),
+                    round(float(row[2]), 8),
+                    round(float(row[3]), 8),
+                    round(float(row[4]), 8),
+                    round(float(row[5]), 8),
+                    round(float(row[7]), 4),
+                    round(float(row[9]), 8),
+                ])
+            except (TypeError, ValueError, IndexError):
+                continue
+        out[interval] = compact
+    return out
+
+
 def dump_baseline_seed(cfg) -> int:
     """抓一輪 24h ticker 與 ATR 寫入 baseline_seed.json。
 
@@ -2175,6 +2293,8 @@ def dump_baseline_seed(cfg) -> int:
             )
             atr = compute_atr(rows, cfg.orderflow_atr_period)
             context = fetch_market_context(session, code, include_flow=True)
+            # Phase 1: seed warm bar history for the zero-REST core
+            seed_bars = _fetch_seed_bars(session, code)
         except Exception as exc:  # noqa: BLE001 - 單一標的失敗不影響其他
             print(f"✗ {code}: {exc}")
             continue
@@ -2183,6 +2303,7 @@ def dump_baseline_seed(cfg) -> int:
             "kline_interval": cfg.orderflow_kline_interval,
             "atr": atr,
             "saved_at": stamp,
+            "bars": seed_bars,
             "snapshot": {
                 "last_price": snapshot.last_price,
                 "high_24h": snapshot.high_24h,
@@ -2221,13 +2342,18 @@ def dump_baseline_seed(cfg) -> int:
             f"｜1d {context.frame('1d').trend if context.frame('1d') else 'n/a'}"
         )
         time.sleep(0.2)
-    BASELINE_SEED_PATH.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
-    CONTEXT_SEED_PATH.write_text(
-        json.dumps({code: {"context": row["context"]} for code, row in out.items()}, ensure_ascii=False, indent=1),
-        encoding="utf-8",
+    atomic_write_json(BASELINE_SEED_PATH, out, indent=1)
+    atomic_write_json(
+        CONTEXT_SEED_PATH,
+        {code: {"context": row["context"]} for code, row in out.items()},
+        indent=1,
+    )
+    bar_count = sum(
+        len(rows) for row in out.values() for rows in (row.get("bars") or {}).values()
     )
     print(
-        f"\n已寫入 {len(out)}/{len(cfg.binance_symbols)} 個標的（含 4h/1d 上下文）→ "
+        f"\n已寫入 {len(out)}/{len(cfg.binance_symbols)} 個標的"
+        f"（含 4h/1d 上下文 + {bar_count:,} 根 K 線歷史）→ "
         f"{BASELINE_SEED_PATH.name} + {CONTEXT_SEED_PATH.name}"
     )
     return len(out)

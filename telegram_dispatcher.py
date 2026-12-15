@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 import requests
@@ -34,6 +35,13 @@ class TelegramDispatcher(TelegramClient):
         self.min_gap_seconds = min_gap_seconds
         self.max_rate_limit_retries = max_rate_limit_retries
         self._last_send_at = 0.0
+        # 所有引擎與新聞 worker 共用同一個 dispatcher；整則發送（含 429 退避）
+        # 序列化，確保全域只有一條發送路徑、一個 429 退避狀態。
+        self._send_lock = threading.Lock()
+
+    def send_alert(self, markdown_text: str, dry_run: bool = False) -> bool:
+        with self._send_lock:
+            return super().send_alert(markdown_text, dry_run)
 
     # ------------------------------------------------------------------ #
     def _throttle(self) -> None:
@@ -103,3 +111,34 @@ class TelegramDispatcher(TelegramClient):
             return "error"
 
         return "error"
+
+
+# --------------------------------------------------------------------- #
+# Process-wide shared dispatcher
+# --------------------------------------------------------------------- #
+_shared_lock = threading.Lock()
+_shared_dispatcher: "TelegramDispatcher | None" = None
+
+
+def shared_dispatcher(cfg) -> "TelegramDispatcher":
+    """Return the single process-wide TelegramDispatcher.
+
+    Phase 2: 8 engines + the news worker previously each built their own
+    dispatcher, so a 429 backoff in one did not throttle the others.
+    """
+    global _shared_dispatcher
+    with _shared_lock:
+        if _shared_dispatcher is None:
+            _shared_dispatcher = TelegramDispatcher(
+                cfg.telegram_bot_token,
+                cfg.telegram_chat_id,
+                cfg.telegram_proxy_url,
+            )
+        return _shared_dispatcher
+
+
+def reset_shared_dispatcher() -> None:
+    """Testing helper: drop the cached singleton."""
+    global _shared_dispatcher
+    with _shared_lock:
+        _shared_dispatcher = None

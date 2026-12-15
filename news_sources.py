@@ -192,15 +192,47 @@ def _request_with_retry(
     return None
 
 
+MAX_HTML_BYTES = 200_000  # 512MB RAM 保護：超過就截斷
+HTML_TIMEOUT = (5, 10)     # 連線 5s / 讀取 10s
+
+
 def fetch_url_html(url: str, cfg: Config) -> str | None:
-    """下載文章 HTML（供內文擷取）；逾時／失敗回傳 None（靜默丟棄）。"""
-    response = _request_with_retry(url, {}, cfg)
-    if response is None:
+    """下載文章 HTML（供內文擷取）；逾時／失敗回傳 None（靜默丟棄）。
+
+    為 Render 免費層加上上限：超過 MAX_HTML_BYTES 就丟棄，避免一篇超長
+    文章把 512MB RAM 吃光；總請求時間也被 timeout 封頂。
+    """
+    try:
+        response = requests.get(
+            url,
+            timeout=HTML_TIMEOUT,
+            proxies=cfg.data_proxies,
+            headers=DEFAULT_HEADERS,
+            stream=True,
+        )
+    except requests.RequestException as exc:
+        log.debug("文章下載失敗：%s", exc)
         return None
     if response.status_code != 200:
         log.warning("文章下載 HTTP %s：%s", response.status_code, url[:90])
         return None
-    return response.text
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=16384):
+            if not chunk:
+                continue
+            chunks.append(chunk)
+            total += len(chunk)
+            if total >= MAX_HTML_BYTES:
+                log.info("文章超過 %d bytes，截斷（%s）", MAX_HTML_BYTES, url[:60])
+                break
+        return b"".join(chunks)[:MAX_HTML_BYTES].decode(response.encoding or "utf-8", errors="replace")
+    except requests.RequestException as exc:
+        log.debug("文章讀取失敗：%s", exc)
+        return None
+    finally:
+        response.close()
 
 
 # --------------------------------------------------------------------- #

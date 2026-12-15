@@ -362,8 +362,13 @@ def grade_signal(
     direction: str,
     kind: str,
     context_age: float | None = None,
+    degraded: bool = False,
 ) -> tuple[int, str, list[str]]:
-    """回傳 (分數 0-100, 等級 A/B/C/—, 理由列表)；完全確定性。"""
+    """回傳 (分數 0-100, 等級 A/B/C/—, 理由列表)；完全確定性。
+
+    degraded=True（Tier 1，REST 不可用）：OI 與資金費率不再參與計分，
+    避免因為資料缺失而無故扣分。
+    """
     if context is None:
         return 0, "—", []
     score = 55
@@ -411,25 +416,30 @@ def grade_signal(
     cvd_veto = kind in ("momentum", "sweep") and cvd_aligned is False
 
     # OI 增减仓矩阵
-    oi_bonus = {
-        ("long_buildup", "long"): 10,
-        ("short_buildup", "short"): 10,
-        ("short_covering", "long"): 5,
-        ("long_liquidation", "short"): 5,
-        ("long_liquidation", "long"): -10,
-        ("short_covering", "short"): -10,
-    }.get((context.oi_matrix, direction), 0)
-    if oi_bonus:
-        score += oi_bonus
-    reasons.append(f"OI {context.oi_matrix_label}")
+    if degraded:
+        oi_bonus = 0
+        reasons.append("OI 中性（降級模式）")
+    else:
+        oi_bonus = {
+            ("long_buildup", "long"): 10,
+            ("short_buildup", "short"): 10,
+            ("short_covering", "long"): 5,
+            ("long_liquidation", "short"): 5,
+            ("long_liquidation", "long"): -10,
+            ("short_covering", "short"): -10,
+        }.get((context.oi_matrix, direction), 0)
+        if oi_bonus:
+            score += oi_bonus
+        reasons.append(f"OI {context.oi_matrix_label}")
 
-    # 资金费率拥挤度
-    if direction == "long" and context.funding_rate > 0.0005:
-        score -= 10
-        reasons.append("資金費率偏多（擁擠）")
-    elif direction == "short" and context.funding_rate < -0.0005:
-        score -= 10
-        reasons.append("資金費率偏空（擁擠）")
+    # 资金费率拥挤度（降級時不計分）
+    if not degraded:
+        if direction == "long" and context.funding_rate > 0.0005:
+            score -= 10
+            reasons.append("資金費率偏多（擁擠）")
+        elif direction == "short" and context.funding_rate < -0.0005:
+            score -= 10
+            reasons.append("資金費率偏空（擁擠）")
 
     # 信号类型加分与震荡抑制
     score += {"absorption": 8, "momentum": 6, "divergence": 4}.get(kind, 0)

@@ -36,6 +36,10 @@ services:
         value: "1"
       - key: NEWS_MAX_SCRAPE_PER_CYCLE
         value: "6"
+      - key: NEWS_DISABLE_BODY_SCRAPE
+        value: "1"
+      - key: ORDERFLOW_REST_REFRESH_SEC
+        value: "14400"
       - key: BINANCE_NEWS_ENABLED
         value: "1"
       - key: BINANCE_NEWS_MAX_AGE_HOURS
@@ -81,7 +85,7 @@ services:
       - key: ORDERFLOW_MIN_SL_PCT_ALTS
         value: "1.40"
       - key: ORDERFLOW_FLOW_META_TTL_SEC
-        value: "3600"
+        value: "7200"
       - key: ORDERFLOW_COOLDOWN_SEC
         value: "7200"
       - key: ORDERFLOW_MIN_GAP_SEC

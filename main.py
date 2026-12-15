@@ -33,7 +33,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 
 from binance_orderflow import (
     CONTEXT_HEALER,
@@ -52,7 +52,7 @@ from health import run_health
 from news_pipeline import run_news_cycle
 from pipeline import Tools, run_full_cycle
 from state import StateStore
-from telegram_dispatcher import TelegramDispatcher
+from telegram_dispatcher import TelegramDispatcher, shared_dispatcher
 
 log = logging.getLogger(__name__)
 
@@ -154,6 +154,10 @@ def _engine_summary() -> dict:
         "engines": len(engines),
         "ws_connected": connected,
         "missing_baseline": stale,
+        "degradation_tiers": {
+            str(tier): sum(1 for e in engines if e._degradation_tier == tier)
+            for tier in (0, 1, 2)
+        },
         "stale_seed_count": len(stale_seed),
         "stale_seed_days": round(
             max((getattr(e, "_seed_age_days", 0.0) for e in engines), default=0.0), 1
@@ -172,7 +176,7 @@ async def _start_orderflow_engine() -> None:
     if not (cfg.telegram_bot_token and cfg.telegram_chat_id):
         log.warning("未設定 Telegram 憑證，訂單流引擎未啟動（/health 仍可用）")
         return
-    dispatcher = TelegramDispatcher(cfg.telegram_bot_token, cfg.telegram_chat_id, cfg.telegram_proxy_url)
+    dispatcher = shared_dispatcher(cfg)
     budget = AlertBudget(cfg.orderflow_max_alerts_per_hour)
     gate = RestGate()
     symbols = list(cfg.binance_symbols)
@@ -235,8 +239,11 @@ def health() -> dict:
 
 
 @app.get("/status")
-def status() -> dict:
-    """引擎健康看板：WS 連線數、成交量、訊號數、REST 熔斷剩餘時間與目前生效的訊號參數。"""
+def status(token: str | None = None, x_status_token: str | None = Header(default=None)) -> dict:
+    """引擎健康看板（若設定 STATUS_AUTH_TOKEN 則需帶 ?token= 或 X-Status-Token）."""
+    expected = getattr(load_config(), "status_auth_token", "")
+    if expected and token != expected and x_status_token != expected:
+        raise HTTPException(status_code=401, detail="unauthorized")
     summary = _engine_summary()
     summary["server_time"] = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     summary["healing_queue_size"] = CONTEXT_HEALER.size()
@@ -350,11 +357,7 @@ def _require_env(cfg: Config) -> None:
 def _build_tools(cfg: Config) -> Tools:
     """組裝推播所需元件：Telegram 發送層與狀態儲存。"""
     return Tools(
-        tg=TelegramDispatcher(
-            cfg.telegram_bot_token,
-            cfg.telegram_chat_id,
-            cfg.telegram_proxy_url,
-        ),
+        tg=shared_dispatcher(cfg),
         state=StateStore(cfg.data_dir / "state.json"),
     )
 
